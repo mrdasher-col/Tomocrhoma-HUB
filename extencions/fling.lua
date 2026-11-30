@@ -117,8 +117,7 @@ local function GetTargetCollidablePart(targetCharacter)
         "HumanoidRootPart", 
         "Torso", 
         "UpperTorso", 
-        "LowerTorso", 
-        "Head"
+        "LowerTorso"
     }
     
     for _, partName in ipairs(priorityParts) do
@@ -178,7 +177,7 @@ local function ExecuteUltraFling(TargetPlayer)
     
 
     local nan = 0 / 0
-    for i = 1, 10 do
+    for i = 1, 13 do
         local nanBv = Instance.new("BodyVelocity")
         nanBv.Velocity = Vector3.new(nan, nan, nan)
         nanBv.MaxForce = Vector3.new(9e30, 9e30, 9e30)
@@ -284,7 +283,7 @@ function fling_hub.fling(targetIdentifier)
     task.spawn(function()
         while FlingActive and targetPlayer and targetPlayer.Parent do
             ExecuteUltraFling(targetPlayer)
-            task.wait(0.1)
+            task.wait(0.000001)
         end
         
         fling_hub.stop_current_fling(initialCFrame)
