@@ -241,10 +241,10 @@ local LocalPlayer = Players.LocalPlayer
 --// CONFIGURATION
 local CONFIG = {
     UpdateInterval = 0.5,
-    TimerInterval = 5,
+    TimerInterval = 0.5,
 
-    FillTransparency = 0.85,
-    OutlineTransparency = 0,
+    FillTransparency = 0.50,
+    OutlineTransparency = 0.5,
 
     HighlightTag = "_WH",
     BillboardTag = "_WBB",
