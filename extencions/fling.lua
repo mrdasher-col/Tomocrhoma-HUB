@@ -283,7 +283,7 @@ function fling_hub.fling(targetIdentifier)
     task.spawn(function()
         while FlingActive and targetPlayer and targetPlayer.Parent do
             ExecuteUltraFling(targetPlayer)
-            task.wait(0.000001)
+            task.wait(0.1)
         end
         
         fling_hub.stop_current_fling(initialCFrame)
