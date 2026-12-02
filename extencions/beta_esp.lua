@@ -29,7 +29,6 @@ local ROLE_ALIASES = {
 	dead     = "dead",
 	muerto   = "dead",
 	gun      = "gun",
-
 }
 
 local DEFAULT_ROLE_EVENTS = {
@@ -39,7 +38,6 @@ local DEFAULT_ROLE_EVENTS = {
 	"ShowRoleSelect",
 	"ShowRoleSelectNew",
 	"GameOver",
-	-- Eventos adicionales habituales en MM2 / clones
 	"UpdatePlayerData",
 	"PlayerDataChanged",
 	"RoundEnd",
@@ -55,7 +53,9 @@ local GUN_OBJECT_NAMES = {
 }
 
 local KNIFE_KEYWORDS = { "knife", "cuchillo", "blade", "dagger", "cleaver", "axe", "scythe" }
-local GUN_KEYWORDS = { "gun", "revolver", "pistol", "sheriff", "raygun", "blaster" }
+local GUN_KEYWORDS = { "gun", "gundrop", "revolver", "pistol", "sheriff", "raygun", "blaster" }
+
+local FADE_TRUST_SECONDS = 20
 
 local function normalizeRole(roleName)
 	if type(roleName) ~= "string" then
@@ -76,6 +76,20 @@ local function containsKeyword(str, list)
 		end
 	end
 	return false
+end
+
+local function isGunToolOrDropName(name)
+	if type(name) ~= "string" then
+		return false
+	end
+	return GUN_OBJECT_NAMES[name] == true or containsKeyword(name, GUN_KEYWORDS)
+end
+
+local function isKnifeToolName(name)
+	if type(name) ~= "string" then
+		return false
+	end
+	return containsKeyword(name, KNIFE_KEYWORDS)
 end
 
 local function parseTimerNumbers(rawText)
@@ -114,7 +128,7 @@ local function resolveGunAdornee(instance)
 		return nil
 	end
 
-	if GUN_OBJECT_NAMES[instance.Name] or containsKeyword(instance.Name, GUN_KEYWORDS) then
+	if instance.Name == "GunDrop" or GUN_OBJECT_NAMES[instance.Name] or containsKeyword(instance.Name, GUN_KEYWORDS) then
 		if instance:IsA("BasePart") or instance:IsA("Model") then
 			return instance
 		end
@@ -128,7 +142,7 @@ local function resolveGunAdornee(instance)
 	end
 
 	if instance.Name == "Handle" and instance:IsA("BasePart") and instance.Parent and instance.Parent:IsA("Tool") then
-		if GUN_OBJECT_NAMES[instance.Parent.Name] or containsKeyword(instance.Parent.Name, GUN_KEYWORDS) then
+		if isGunToolOrDropName(instance.Parent.Name) then
 			return instance.Parent
 		end
 	end
@@ -174,13 +188,15 @@ function esp.new(config)
 	self.PlayerRoles = {}
 	self.Visuals = {}
 	self.GunVisuals = {}
-	self.CharacterConns = {}
+	self.PlayerConns = {}
 	self.EventConns = {}
 	self.HookedRemotes = {}
 	self.Running = false
 
 	self.RoundLoopThread = nil
-	self.FadeFallbackThread = nil
+	self.FadeTrustThread = nil
+	self.LastFadeTime = 0
+	self.TrustingFade = false
 	self.InventoryFallbackActive = false
 	self.FadeSheriffName = nil
 
@@ -467,12 +483,19 @@ function esp:RefreshAllVisuals()
 	self:RefreshAllGunVisuals()
 end
 
-function esp:SetPlayerRole(playerName, roleName)
+function esp:SetPlayerRole(playerName, roleName, fromFade)
 	if type(playerName) ~= "string" or playerName == "" then
 		return
 	end
 
 	local normalized = normalizeRole(roleName)
+	local currentRole = self.PlayerRoles[playerName]
+
+	-- Durante los 20s posteriores a Fade, no sobrescribir un rol válido de Fade con un "innocent" genérico
+	if not fromFade and self.TrustingFade and normalized == "innocent" and currentRole and currentRole ~= "dead" then
+		return
+	end
+
 	self.PlayerRoles[playerName] = normalized
 
 	local targetPlayer = Players:FindFirstChild(playerName)
@@ -486,27 +509,26 @@ function esp:AssignGunHolderRole(playerName)
 		return
 	end
 
-	-- Si Fade reportó un Sheriff y quien tiene/porta la Gun no es ese mismo nombre, se marca como Hero
 	if self.FadeSheriffName and self.FadeSheriffName ~= "" and playerName ~= self.FadeSheriffName then
-		self:SetPlayerRole(playerName, "hero")
+		self:SetPlayerRole(playerName, "hero", false)
 	else
 		if not self.FadeSheriffName then
 			self.FadeSheriffName = playerName
 		end
 		if self.PlayerRoles[playerName] ~= "hero" then
-			self:SetPlayerRole(playerName, "sheriff")
+			self:SetPlayerRole(playerName, "sheriff", false)
 		end
 	end
 end
 
-function esp:InspectPlayerInventory(player)
+function esp:InspectPlayerInventory(player, allowDefaultInnocent)
 	if not player or player == LocalPlayer then
 		return
 	end
 
 	local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
 	if hum and hum.Health <= 0 then
-		self:SetPlayerRole(player.Name, "dead")
+		self:SetPlayerRole(player.Name, "dead", false)
 		return
 	end
 
@@ -519,9 +541,9 @@ function esp:InspectPlayerInventory(player)
 		end
 		for _, item in ipairs(container:GetChildren()) do
 			if item:IsA("Tool") then
-				if GUN_OBJECT_NAMES[item.Name] or containsKeyword(item.Name, GUN_KEYWORDS) then
+				if isGunToolOrDropName(item.Name) then
 					foundGun = true
-				elseif containsKeyword(item.Name, KNIFE_KEYWORDS) then
+				elseif isKnifeToolName(item.Name) then
 					foundKnife = true
 				end
 			end
@@ -534,44 +556,49 @@ function esp:InspectPlayerInventory(player)
 	if foundGun then
 		self:AssignGunHolderRole(player.Name)
 	elseif foundKnife then
-		self:SetPlayerRole(player.Name, "murder")
-	elseif self.RoundActiveDetected and not self.PlayerRoles[player.Name] then
-		self:SetPlayerRole(player.Name, "innocent")
+		self:SetPlayerRole(player.Name, "murder", false)
+	elseif allowDefaultInnocent and not self.TrustingFade and self.RoundActiveDetected and not self.PlayerRoles[player.Name] then
+		self:SetPlayerRole(player.Name, "innocent", false)
 	end
 end
 
-function esp:RunInventoryFallbackPass()
+function esp:RunInventoryFallbackPass(allowDefaultInnocent)
 	for _, player in ipairs(Players:GetPlayers()) do
 		if player ~= LocalPlayer then
-			self:InspectPlayerInventory(player)
+			self:InspectPlayerInventory(player, allowDefaultInnocent)
 		end
 	end
 end
 
-function esp:ScheduleFadeInventoryFallback()
-	if self.FadeFallbackThread then
-		task.cancel(self.FadeFallbackThread)
-		self.FadeFallbackThread = nil
+function esp:StartFadeTrustAndInventoryCycle()
+	if self.FadeTrustThread then
+		task.cancel(self.FadeTrustThread)
+		self.FadeTrustThread = nil
 	end
 
+	self.LastFadeTime = os.clock()
+	self.TrustingFade = true
 	self.InventoryFallbackActive = false
 
-	self.FadeFallbackThread = task.spawn(function()
-		task.wait(14)
+	self.FadeTrustThread = task.spawn(function()
+		-- 1) Confiar en Fade durante los primeros 20 segundos sin perder roles
+		task.wait(FADE_TRUST_SECONDS)
 		if not self.Running then
 			return
 		end
 
+		self.TrustingFade = false
 		self.RoundActiveDetected = true
 		self.InventoryFallbackActive = true
 
 		if self.Options.Inspector then
-			print("[esp] Fallback de inventario activado (14s después de Fade)")
+			print(string.format("[esp] Pasaron %ds de Fade -> Confiando en inventario", FADE_TRUST_SECONDS))
 		end
 
+		-- 2) Después de 20s, confiar y revisar continuamente el inventario
 		while self.Running and self.InventoryFallbackActive do
-			self:RunInventoryFallbackPass()
-			task.wait(0.75)
+			self:RunInventoryFallbackPass(true)
+			task.wait(0.6)
 		end
 	end)
 end
@@ -584,6 +611,7 @@ function esp:RefreshDeadRoles(force)
 
 	self.LastDeadRefreshTime = now
 	self.RoundActiveDetected = false
+	self.TrustingFade = false
 	self.InventoryFallbackActive = false
 
 	for _, player in ipairs(Players:GetPlayers()) do
@@ -606,26 +634,26 @@ function esp:ExtractFadeSheriffFromValue(val)
 		local p = Players:FindFirstChild(val)
 		if p then
 			self.FadeSheriffName = p.Name
-			self:SetPlayerRole(p.Name, "sheriff")
+			self:SetPlayerRole(p.Name, "sheriff", true)
 		end
 	elseif typeof(val) == "Instance" and val:IsA("Player") then
 		self.FadeSheriffName = val.Name
-		self:SetPlayerRole(val.Name, "sheriff")
+		self:SetPlayerRole(val.Name, "sheriff", true)
 	elseif type(val) == "table" then
 		for k, v in pairs(val) do
 			if type(k) == "string" and string.find(string.lower(k), "sheriff", 1, true) then
 				if type(v) == "string" then
 					self.FadeSheriffName = v
-					self:SetPlayerRole(v, "sheriff")
+					self:SetPlayerRole(v, "sheriff", true)
 				elseif typeof(v) == "Instance" and v:IsA("Player") then
 					self.FadeSheriffName = v.Name
-					self:SetPlayerRole(v.Name, "sheriff")
+					self:SetPlayerRole(v.Name, "sheriff", true)
 				end
 			elseif type(v) == "table" and v.Role and string.lower(tostring(v.Role)) == "sheriff" then
 				local pName = (type(k) == "string" and k) or (type(v.Player) == "string" and v.Player)
 				if pName then
 					self.FadeSheriffName = pName
-					self:SetPlayerRole(pName, "sheriff")
+					self:SetPlayerRole(pName, "sheriff", true)
 				end
 			end
 		end
@@ -637,23 +665,28 @@ function esp:ExtractRolesFromTable(tbl, eventName)
 		return
 	end
 
+	local isFade = (eventName == "Fade")
+
 	for key, val in pairs(tbl) do
 		if type(key) == "string" and type(val) == "table" and val.Role ~= nil then
 			local isDead = (val.Dead == true) or (val.Killed == true)
 			local role = isDead and "dead" or val.Role
-			if eventName == "Fade" and normalizeRole(role) == "sheriff" then
+			if isFade and normalizeRole(role) == "sheriff" then
 				self.FadeSheriffName = key
 			end
-			self:SetPlayerRole(key, role)
+			self:SetPlayerRole(key, role, isFade)
 		elseif type(val) == "table" and type(val.Player) == "string" and val.Role ~= nil then
 			local isDead = (val.Dead == true) or (val.Killed == true)
 			local role = isDead and "dead" or val.Role
-			if eventName == "Fade" and normalizeRole(role) == "sheriff" then
+			if isFade and normalizeRole(role) == "sheriff" then
 				self.FadeSheriffName = val.Player
 			end
-			self:SetPlayerRole(val.Player, role)
+			self:SetPlayerRole(val.Player, role, isFade)
 		elseif type(key) == "string" and type(val) == "string" and Players:FindFirstChild(key) then
-			self:SetPlayerRole(key, val)
+			if isFade and normalizeRole(val) == "sheriff" then
+				self.FadeSheriffName = key
+			end
+			self:SetPlayerRole(key, val, isFade)
 		end
 	end
 end
@@ -664,7 +697,7 @@ function esp:LogEvent(eventName, ...)
 
 	if eventName == "Fade" then
 		self.FadeSheriffName = nil
-		self:ScheduleFadeInventoryFallback()
+		self:StartFadeTrustAndInventoryCycle()
 	end
 
 	if self.Options.Inspector then
@@ -701,7 +734,7 @@ function esp:LogEvent(eventName, ...)
 			end
 		else
 			if eventName == "RoleSelect" and index == 1 and type(value) == "string" and LocalPlayer then
-				self:SetPlayerRole(LocalPlayer.Name, value)
+				self:SetPlayerRole(LocalPlayer.Name, value, false)
 			end
 			if self.Options.Inspector then
 				print("     Valor directo:", tostring(value))
@@ -712,6 +745,10 @@ function esp:LogEvent(eventName, ...)
 	if eventName == "RoundStart" or eventName == "MapLoaded" then
 		self.RoundActiveDetected = true
 		self.StaleChecks = 0
+		if not self.TrustingFade then
+			self.InventoryFallbackActive = true
+			self:RunInventoryFallbackPass(true)
+		end
 	elseif eventName == "GameOver" or eventName == "RoundEnd" or eventName == "LobbyStart" then
 		self:RefreshDeadRoles(false)
 	end
@@ -733,6 +770,11 @@ function esp:StartSmartRoundMonitor()
 				continue
 			end
 
+			-- Si estamos en los primeros 20s de confianza tras Fade, no marcar como muerto por temporizador quieto
+			if self.TrustingFade then
+				continue
+			end
+
 			local part = Workspace:FindFirstChild("RoundTimerPart")
 			local surfaceGui = part and part:FindFirstChild("SurfaceGui")
 			local timerLabel = surfaceGui and surfaceGui:FindFirstChild("Timer")
@@ -749,22 +791,15 @@ function esp:StartSmartRoundMonitor()
 						self.StaleChecks = 0
 						if not self.RoundActiveDetected then
 							self.RoundActiveDetected = true
-							self:RunInventoryFallbackPass()
+							self.InventoryFallbackActive = true
+							self:RunInventoryFallbackPass(true)
 						end
 					else
 						self.StaleChecks += 1
-
 						local hasActiveRoles = next(self.PlayerRoles) ~= nil
-						if self.StaleChecks >= 2 and (self.RoundActiveDetected or hasActiveRoles) then
+						if self.StaleChecks >= 4 and (self.RoundActiveDetected or hasActiveRoles) then
 							self:RefreshDeadRoles(false)
 						end
-					end
-				end
-			else
-				if self.RoundActiveDetected then
-					self.StaleChecks += 1
-					if self.StaleChecks >= 2 then
-						self:RefreshDeadRoles(false)
 					end
 				end
 			end
@@ -792,22 +827,85 @@ function esp:HookRemoteEvent(remoteEvent)
 	end
 end
 
+function esp:HookPlayerContainer(player, container)
+	if not container then
+		return
+	end
+
+	local addedConn = container.ChildAdded:Connect(function(child)
+		if self.Running and child:IsA("Tool") then
+			self:InspectPlayerInventory(player, false)
+		end
+	end)
+
+	local removedConn = container.ChildRemoved:Connect(function(child)
+		if self.Running and child:IsA("Tool") then
+			self:InspectPlayerInventory(player, false)
+		end
+	end)
+
+	table.insert(self.PlayerConns[player], addedConn)
+	table.insert(self.PlayerConns[player], removedConn)
+end
+
+function esp:HookCharacter(player, char)
+	if not char then
+		return
+	end
+
+	self:HookPlayerContainer(player, char)
+
+	local hum = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 5)
+	if hum and hum:IsA("Humanoid") then
+		table.insert(self.PlayerConns[player], hum.Died:Connect(function()
+			if self.Running then
+				self:SetPlayerRole(player.Name, "dead", false)
+			end
+		end))
+	end
+
+	self:InspectPlayerInventory(player, false)
+	self:UpdatePlayerVisuals(player)
+end
+
+function esp:UnhookPlayer(player)
+	local conns = self.PlayerConns[player]
+	if conns then
+		for _, conn in ipairs(conns) do
+			conn:Disconnect()
+		end
+		self.PlayerConns[player] = nil
+	end
+end
+
 function esp:HookPlayer(player)
 	if player == LocalPlayer then
 		return
 	end
 
-	if self.CharacterConns[player] then
-		self.CharacterConns[player]:Disconnect()
+	self:UnhookPlayer(player)
+	self.PlayerConns[player] = {}
+
+	local backpack = player:FindFirstChildOfClass("Backpack")
+	if backpack then
+		self:HookPlayerContainer(player, backpack)
 	end
 
-	self.CharacterConns[player] = player.CharacterAdded:Connect(function()
+	table.insert(self.PlayerConns[player], player.ChildAdded:Connect(function(child)
+		if self.Running and child:IsA("Backpack") then
+			self:HookPlayerContainer(player, child)
+		end
+	end))
+
+	table.insert(self.PlayerConns[player], player.CharacterAdded:Connect(function(char)
 		task.wait(0.1)
-		self:UpdatePlayerVisuals(player)
-	end)
+		if self.Running then
+			self:HookCharacter(player, char)
+		end
+	end))
 
 	if player.Character then
-		self:UpdatePlayerVisuals(player)
+		self:HookCharacter(player, player.Character)
 	end
 end
 
@@ -828,10 +926,7 @@ function esp:Start()
 	end))
 
 	table.insert(self.EventConns, Players.PlayerRemoving:Connect(function(player)
-		if self.CharacterConns[player] then
-			self.CharacterConns[player]:Disconnect()
-			self.CharacterConns[player] = nil
-		end
+		self:UnhookPlayer(player)
 		self:DestroyPlayerVisuals(player)
 		self.PlayerRoles[player.Name] = nil
 	end))
@@ -870,7 +965,6 @@ function esp:Start()
 		end
 	end
 
-	-- Hook automático si aparece un RemoteEvent nuevo en la carpeta
 	table.insert(self.EventConns, self.RemotesFolder.ChildAdded:Connect(function(child)
 		if self.Running and child:IsA("RemoteEvent") and wantedSet[child.Name] then
 			self:HookRemoteEvent(child)
@@ -883,6 +977,7 @@ end
 
 function esp:Stop()
 	self.Running = false
+	self.TrustingFade = false
 	self.InventoryFallbackActive = false
 
 	if self.RoundLoopThread then
@@ -890,9 +985,9 @@ function esp:Stop()
 		self.RoundLoopThread = nil
 	end
 
-	if self.FadeFallbackThread then
-		task.cancel(self.FadeFallbackThread)
-		self.FadeFallbackThread = nil
+	if self.FadeTrustThread then
+		task.cancel(self.FadeTrustThread)
+		self.FadeTrustThread = nil
 	end
 
 	for _, conn in ipairs(self.EventConns) do
@@ -901,10 +996,9 @@ function esp:Stop()
 	table.clear(self.EventConns)
 	table.clear(self.HookedRemotes)
 
-	for _, conn in pairs(self.CharacterConns) do
-		conn:Disconnect()
+	for player in pairs(self.PlayerConns) do
+		self:UnhookPlayer(player)
 	end
-	table.clear(self.CharacterConns)
 
 	for player in pairs(self.Visuals) do
 		self:DestroyPlayerVisuals(player)
