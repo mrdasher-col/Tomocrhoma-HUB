@@ -26,10 +26,10 @@ local ROLE_ALIASES = {
 	sherrif  = "sheriff",
 	hero     = "hero",
 	heroe    = "hero",
-	heroe    = "hero",
 	dead     = "dead",
 	muerto   = "dead",
 	gun      = "gun",
+
 }
 
 local DEFAULT_ROLE_EVENTS = {
