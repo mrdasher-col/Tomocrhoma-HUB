@@ -207,6 +207,13 @@ UserInputService.InputBegan:Connect(function(input, processed)
     end
 end)
 
+---NOTE---
+
+I Wish everyone can enjoin this MM2 ESP and please PLEASE dont steal it or i need to obfuscate EVERY
+CODE.
+
+--------- I wish U a merry crhismas!
+
 
                                                                 
     ▄▄▄                    ▄▄▄▄▄▄
@@ -1059,5 +1066,23 @@ function ESPModule:Destroy()
 
     print("[ESP] Module destroyed.")
 end
+
+print([[
+
+_______   ________  ________     
+|\  ___ \ |\   ____\|\   __  \    
+\ \   __/|\ \  \___|\ \  \|\  \   
+ \ \  \_|/_\ \_____  \ \   ____\  
+  \ \  \_|\ \|____|\  \ \  \___|  
+   \ \_______\ _______\ \__\      
+    \|_______|\________|\|__|     
+     _____ ______   _____ ______     _______     
+    |\   _ \  _   \|\   _ \  _   \  /  ___  \    
+    \ \  \\\__\ \  \ \  \\\__\ \  \/__/|_/  /|   
+     \ \  \\|__| \  \ \  \\|__| \  \__|//  / /   
+      \ \  \    \ \  \ \  \    \ \  \  /  /_/__  
+       \ \__\    \ \__\ \__\    \ \__\|\________\
+        \|__|     \|__| \|__|     \|__| \|_______|  -By dasher                                                              
+]])
 
 return ESPModule
