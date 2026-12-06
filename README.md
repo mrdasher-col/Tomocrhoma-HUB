@@ -1,2 +1,2 @@
 # Tomocrhoma-HUB
-Warning exploiting  is baneable on roblox this repo is for educacional propouses
+All of scrips here are on Testing so is not recomended to use here but can be a good idea ngl
