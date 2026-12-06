@@ -1,4 +1,7 @@
-
+--[[
+    ESP MODULE | MM2 (V2.1 - Fixed)
+    Event Hooks + Atomic Role Cache + Inventory Fallback + UI Ready
+]]
 
 local ESPModule = {}
 ESPModule.__index = ESPModule
@@ -10,7 +13,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local LocalPlayer = Players.LocalPlayer
 
---// CONFIGURACIÓN POR DEFECTO
+--// DEFAULT CONFIG
 local DEFAULT_CONFIG = {
     UpdateInterval = 0.35,
     TimerInterval = 0.5,
@@ -31,7 +34,7 @@ local DEFAULT_CONFIG = {
     SmartRound = true,
 }
 
---// COLORES POR DEFECTO
+--// DEFAULT COLORS
 local DEFAULT_COLORS = {
     innocent = Color3.fromRGB(0, 255, 80),
     murder   = Color3.fromRGB(255, 40, 40),
@@ -41,11 +44,11 @@ local DEFAULT_COLORS = {
     gun      = Color3.fromRGB(255, 220, 0),
 }
 
---// CACHÉ Y ESTADO ATÓMICO
+--// ATOMIC ROLE CACHE & STATE
 local roleCache = {
     generation = 0,
-    roles = {},        -- [playerName] = "Murderer" | "Sheriff" | "Hero" | "Innocent"
-    dead = {},         -- [playerName] = true
+    roles = {},
+    dead = {},
     sheriffName = nil,
     murdererName = nil,
     sheriffDead = false,
@@ -67,10 +70,9 @@ local roundActive = true
 local isInitialized = false
 local fadeFallbackToken = 0
 
-local gameplayFolder = nil
 local getPlayerDataRemote = nil
 
---// OPCIONES Y VISUALES ACTIVOS
+--// ACTIVE VISUAL OPTIONS
 local activeOptions = {
     Outline = DEFAULT_CONFIG.Outline,
     Box = DEFAULT_CONFIG.Box,
@@ -91,7 +93,7 @@ local activeColors = {
 
 local activeFillTransparency = DEFAULT_CONFIG.FillTransparency
 local activeOutlineTransparency = DEFAULT_CONFIG.OutlineTransparency
-local activeRoleFilter = nil -- nil = mostrar todos
+local activeRoleFilter = nil
 
 -- Forward declarations
 local updatePlayer
@@ -99,10 +101,12 @@ local checkAndTrackGunDrop
 local watchSheriffDeath
 local syncFromServerData
 
---// UTILIDADES
+--// HELPERS
 local function disconnect(connection)
     if connection then
-        connection:Disconnect()
+        pcall(function()
+            connection:Disconnect()
+        end)
     end
 end
 
@@ -141,7 +145,7 @@ local function canonicalRoleName(roleName)
     return "Innocent"
 end
 
---// GESTIÓN DE CACHÉ (EVITA SUPERPOSICIÓN DE ROLES)
+--// CACHE CLEANUP (PREVENTS ROLE OVERLAP)
 local function clearRoleCache(reason)
     roleCache.generation += 1
     table.clear(roleCache.roles)
@@ -154,11 +158,10 @@ local function clearRoleCache(reason)
     sheriffDeathConnection = nil
 
     if reason then
-        print("[ESP] Caché de roles limpiada (" .. reason .. ") | Gen:", roleCache.generation)
+        print("[ESP] Role cache cleared (" .. tostring(reason) .. ") | Gen:", roleCache.generation)
     end
 end
 
--- Garantiza que solo exista 1 Murderer y 1 Sheriff en caché
 local function assignExclusiveRole(playerName, role)
     local canonical = canonicalRoleName(role)
 
@@ -183,7 +186,7 @@ local function assignExclusiveRole(playerName, role)
     roleCache.roles[playerName] = canonical
 end
 
---// PARTES Y LIMPIEZA DE ESP
+--// VISUALS
 local function getBillboardPart(target)
     if not target then
         return nil
@@ -228,7 +231,6 @@ local function clearESP(target)
     end
 end
 
---// HIGHLIGHT Y BILLBOARD
 local function applyHighlight(target, color)
     if not target or not target.Parent then
         return
@@ -313,7 +315,7 @@ local function applyBillboard(target, text, color)
     return billboard
 end
 
---// DETECCIÓN DE INVENTARIO
+--// INVENTORY HELPERS
 local function getInventoryItems(player)
     local items = {}
     local character = player.Character
@@ -371,7 +373,7 @@ local function isPlayerDead(player)
     return false
 end
 
---// VIGILANCIA MUERTE DEL SHERIFF
+--// SHERIFF DEATH WATCH
 watchSheriffDeath = function(player)
     disconnect(sheriffDeathConnection)
     sheriffDeathConnection = nil
@@ -397,7 +399,7 @@ watchSheriffDeath = function(player)
 
             roleCache.sheriffDead = true
             roleCache.dead[player.Name] = true
-            print("[ESP] Sheriff eliminado:", player.Name)
+            print("[ESP] Sheriff died:", player.Name)
 
             for _, target in ipairs(Players:GetPlayers()) do
                 task.spawn(updatePlayer, target)
@@ -420,7 +422,7 @@ watchSheriffDeath = function(player)
     end)
 end
 
---// RESOLUCIÓN DE ROL Y VISUALES
+--// ROLE RESOLUTION & PLAYER UPDATE
 local function resolveEffectiveRoleKey(player)
     if activeOptions.SmartRound and not roundActive then
         return "dead"
@@ -485,7 +487,7 @@ updatePlayer = function(player)
     applyBillboard(head, labelText, color)
 end
 
---// TRACKING DE GUNDROP
+--// GUNDROP TRACKING
 local function refreshGunDropVisual(obj)
     if not obj or not obj.Parent then
         return
@@ -530,15 +532,14 @@ checkAndTrackGunDrop = function(obj)
     table.insert(globalConnections, connection)
 end
 
---// PARSEO DE DATOS DE MM2 (FULL SNAPSHOT vs DELTA)
+--// SERVER DATA SYNC & PARSER
 local function applyPlayerDataTable(data, isFullSnapshot)
     if type(data) ~= "table" then
         return
     end
 
-    -- Si es snapshot completo (GetPlayerData / RoleSelect / RoundStart), limpiamos primero
     if isFullSnapshot then
-        clearRoleCache("Snapshot de ronda")
+        clearRoleCache("Snapshot")
         roundActive = true
     end
 
@@ -568,16 +569,19 @@ local function applyPlayerDataTable(data, isFullSnapshot)
     end
 end
 
--- Consulta directa a GetPlayerData:InvokeServer()
 syncFromServerData = function(forceClear)
     if not getPlayerDataRemote then
         local remotes = ReplicatedStorage:FindFirstChild("Remotes")
         local gameplay = remotes and remotes:FindFirstChild("Gameplay")
-        getPlayerDataRemote = (gameplay and gameplay:FindFirstChild("GetPlayerData"))
+        local candidate = (gameplay and gameplay:FindFirstChild("GetPlayerData"))
             or ReplicatedStorage:FindFirstChild("GetPlayerData", true)
+
+        if candidate and candidate:IsA("RemoteFunction") then
+            getPlayerDataRemote = candidate
+        end
     end
 
-    if not getPlayerDataRemote or not getPlayerDataRemote:IsA("RemoteFunction") then
+    if not getPlayerDataRemote then
         return false
     end
 
@@ -593,7 +597,7 @@ syncFromServerData = function(forceClear)
     return false
 end
 
---// FALLBACK DE INVENTARIO
+--// INVENTORY FALLBACK
 local function recoverUnknownRoles()
     if not inventoryFallbackEnabled then
         return
@@ -609,20 +613,18 @@ local function recoverUnknownRoles()
 
             if invRole == "Murderer" and roleCache.roles[player.Name] ~= "Murderer" then
                 assignExclusiveRole(player.Name, "Murderer")
-                print("[ESP] Murderer recuperado por inventario:", player.Name)
             elseif invRole == "Gun" then
                 if roleCache.sheriffDead then
                     roleCache.roles[player.Name] = "Hero"
                 elseif not roleCache.sheriffName then
                     assignExclusiveRole(player.Name, "Sheriff")
-                    print("[ESP] Sheriff recuperado por inventario:", player.Name)
                 end
             end
         end
     end
 end
 
---// MONITOR DE TIMER DE RONDA
+--// ROUND TIMER MONITOR
 local function getTimerLabel()
     local timerPart = Workspace:FindFirstChild("RoundTimerPart")
     if not timerPart then
@@ -659,7 +661,7 @@ local function checkRoundTimer()
     if currentText == lastTimerText then
         if roundActive then
             roundActive = false
-            clearRoleCache("Timer pausado / Fin de ronda")
+            clearRoleCache("Timer paused")
             for _, player in ipairs(Players:GetPlayers()) do
                 updatePlayer(player)
             end
@@ -671,12 +673,11 @@ local function checkRoundTimer()
 
     if not roundActive then
         roundActive = true
-        print("[ESP] Timer reanudado -> Sincronizando roles...")
         syncFromServerData(true)
     end
 end
 
---// HOOK DE JUGADORES
+--// PLAYER HOOK & VISUAL REFRESH
 local function hookPlayer(player)
     if player == LocalPlayer or playerConnections[player] then
         return
@@ -714,8 +715,7 @@ local function refreshAllVisualsInternal()
     end
 end
 
---// API PÚBLICA
-
+--// PUBLIC API
 function ESPModule:SetEnabled(state)
     espEnabled = state == true
 
@@ -861,7 +861,6 @@ function ESPModule:Stop()
     self:SetEnabled(false)
 end
 
---// CONSTRUCTOR PARA UI
 function ESPModule.new(opts)
     opts = type(opts) == "table" and opts or {}
 
@@ -906,7 +905,6 @@ function ESPModule.new(opts)
     })
 end
 
---// INICIALIZACIÓN
 function ESPModule:Init()
     if isInitialized then
         return
@@ -914,13 +912,11 @@ function ESPModule:Init()
 
     isInitialized = true
 
-    -- GunDrops existentes y nuevos
     for _, obj in ipairs(Workspace:GetDescendants()) do
         checkAndTrackGunDrop(obj)
     end
     table.insert(globalConnections, Workspace.DescendantAdded:Connect(checkAndTrackGunDrop))
 
-    -- Jugadores existentes y nuevos
     for _, player in ipairs(Players:GetPlayers()) do
         hookPlayer(player)
     end
@@ -954,20 +950,21 @@ function ESPModule:Init()
         end
     end))
 
-    -- Hook de Remotes de MM2
     task.spawn(function()
         local remotes = ReplicatedStorage:WaitForChild("Remotes", 10)
-        gameplayFolder = remotes and remotes:WaitForChild("Gameplay", 10)
+        local gameplay = remotes and remotes:WaitForChild("Gameplay", 10)
 
-        if not gameplayFolder then
-            warn("[ESP] No se encontró Remotes.Gameplay")
+        if not gameplay then
+            warn("[ESP] Gameplay remotes not found.")
             return
         end
 
-        getPlayerDataRemote = gameplayFolder:FindFirstChild("GetPlayerData")
+        local candidate = gameplay:FindFirstChild("GetPlayerData")
             or ReplicatedStorage:FindFirstChild("GetPlayerData", true)
+        if candidate and candidate:IsA("RemoteFunction") then
+            getPlayerDataRemote = candidate
+        end
 
-        -- Eventos de inicio / limpieza de ronda
         local resetEvents = {
             Fade = true,
             RoundStart = true,
@@ -990,12 +987,11 @@ function ESPModule:Init()
         }
 
         for _, eventName in ipairs(allEvents) do
-            local remote = gameplayFolder:FindFirstChild(eventName)
+            local remote = gameplay:FindFirstChild(eventName)
             if remote and remote:IsA("RemoteEvent") then
                 local conn = remote.OnClientEvent:Connect(function(...)
                     local args = { ... }
 
-                    -- Si termina la ronda, purgamos la caché
                     if eventName == "GameOver" or eventName == "RoundEndFade" then
                         roundActive = false
                         clearRoleCache(eventName)
@@ -1003,13 +999,11 @@ function ESPModule:Init()
                         return
                     end
 
-                    -- Si empieza nueva ronda o selección de rol, limpiamos caché previa
                     if resetEvents[eventName] then
                         roundActive = true
                         clearRoleCache(eventName)
                     end
 
-                    -- Fallback de 14s tras Fade si algún rol no llegó por evento
                     if eventName == "Fade" and activeOptions.SmartRound and inventoryFallbackEnabled then
                         fadeFallbackToken += 1
                         local token = fadeFallbackToken
@@ -1031,7 +1025,6 @@ function ESPModule:Init()
                         end
                     end
 
-                    -- Si el evento no trajo la tabla directamente, pedimos snapshot al servidor
                     if not parsedAnyTable and resetEvents[eventName] then
                         task.delay(0.25, function()
                             syncFromServerData(true)
@@ -1043,11 +1036,9 @@ function ESPModule:Init()
             end
         end
 
-        -- Sincronización inicial al ejecutar el script
         syncFromServerData(true)
     end)
 
-    -- Loop principal de renderizado ESP
     task.spawn(function()
         while isInitialized do
             if espEnabled then
@@ -1059,7 +1050,6 @@ function ESPModule:Init()
         end
     end)
 
-    -- Loop de Timer + Sincronización de respaldo + Inventario
     task.spawn(function()
         while isInitialized do
             checkRoundTimer()
@@ -1075,10 +1065,9 @@ function ESPModule:Init()
         end
     end)
 
-    print("[ESP] Módulo V2 inicializado correctamente.")
+    print("[ESP] Module V2.1 initialized.")
 end
 
---// DESTROY
 function ESPModule:Destroy()
     if not isInitialized then
         return
@@ -1118,7 +1107,7 @@ function ESPModule:Destroy()
     timerInitialized = false
     lastTimerText = nil
 
-    print("[ESP] Módulo destruido.")
+    print("[ESP] Module destroyed.")
 end
 
 return ESPModule
