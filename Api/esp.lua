@@ -1,6 +1,8 @@
 --[[
-    ESP MODULE | MM2 (V2.4 - Strict Event Presence = Alive, Missing = Dead)
-    Continuous Event Hooks + Torso Laser + Box ESP + UI Ready
+    ESP MODULE | MM2 (V2.6 - Full MM2 Role Remotes Hook + Atomic Cache)
+    Hooks: GetPlayerData, RoleSelect, ShowRoleSelect, ShowRoleSelectNew,
+           RoundStart, Fade, PlayerDataChanged, UpdatePlayerData,
+           RoundEndFade, GameOver
 ]]
 
 local ESPModule = {}
@@ -17,7 +19,7 @@ local LocalPlayer = Players.LocalPlayer
 --// DEFAULT CONFIG
 local DEFAULT_CONFIG = {
     UpdateInterval = 0.20,
-    FallbackInterval = 1.0,
+    SyncInterval = 1.0,
 
     FillTransparency = 0.50,
     OutlineTransparency = 0.0,
@@ -45,11 +47,11 @@ local DEFAULT_COLORS = {
     gun      = Color3.fromRGB(255, 220, 0),
 }
 
---// STRICT EVENT CACHE & STATE
+--// ATOMIC ROLE CACHE & STATE
 local roleCache = {
     generation = 0,
     roles = {},          -- [playerName] = "Murderer" | "Sheriff" | "Hero" | "Innocent"
-    inEvent = {},        -- [playerName] = true ONLY if reported in round events/data
+    inEvent = {},        -- [playerName] = true
     dead = {},           -- [playerName] = true
     sheriffName = nil,
     murdererName = nil,
@@ -66,7 +68,8 @@ local globalConnections = {}
 local sheriffDeathConnection = nil
 local renderConnection = nil
 
-local espEnabled = true
+-- Inicia desactivado hasta que el usuario lo active
+local espEnabled = false
 local inventoryFallbackEnabled = DEFAULT_CONFIG.InventoryFallback
 local roundActive = false
 local roundEnded = true
@@ -229,12 +232,14 @@ local function assignRoleFromEvent(playerName, role)
         if sheriffPlayer then
             watchSheriffDeath(sheriffPlayer)
         end
+    elseif canonical == "Hero" then
+        roleCache.sheriffDead = true
     end
 
     roleCache.roles[playerName] = canonical
 end
 
---// STRICT RULE: IF NOT IN EVENTS (OR MARKED DEAD / ROUND ENDED) -> DEAD
+--// STRICT EVENT PRESENCE RULE
 resolveEffectiveRoleKey = function(player)
     if not player then
         return "dead"
@@ -248,7 +253,6 @@ resolveEffectiveRoleKey = function(player)
         return "dead"
     end
 
-    -- Si el nombre no aparece en los eventos de la ronda actual, se considera muerto
     if roleCache.inEvent[player.Name] ~= true then
         return "dead"
     end
@@ -274,7 +278,7 @@ local function isRoleAllowedByFilter(roleKey)
     return activeRoleFilter[roleKey] == true
 end
 
---// TRACER / LASER LINE (DRAWING API)
+--// TRACER / LASER LINE (ALWAYS VISIBLE)
 local function getOrCreateTracer(player)
     if not hasDrawingLib then
         return nil
@@ -327,6 +331,9 @@ local function updateTracers()
         return
     end
 
+    local vp = cam.ViewportSize
+    local origin = Vector2.new(vp.X * 0.5, vp.Y)
+
     for _, player in ipairs(Players:GetPlayers()) do
         if player == LocalPlayer then
             hideTracer(player)
@@ -339,18 +346,24 @@ local function updateTracers()
 
             local torso = shouldShow and getTorsoPart(player.Character) or nil
             if torso then
-                local screenPos, onScreen = cam:WorldToViewportPoint(torso.Position)
-                if onScreen and screenPos.Z > 0 then
-                    local line = getOrCreateTracer(player)
-                    if line then
-                        local origin = Vector2.new(cam.ViewportSize.X * 0.5, cam.ViewportSize.Y)
-                        line.From = origin
-                        line.To = Vector2.new(screenPos.X, screenPos.Y)
-                        line.Color = activeColors[roleKey] or activeColors.dead
-                        line.Visible = true
-                    end
-                else
-                    hideTracer(player)
+                local screenPos = cam:WorldToViewportPoint(torso.Position)
+                local targetX = screenPos.X
+                local targetY = screenPos.Y
+
+                if screenPos.Z < 0 then
+                    targetX = vp.X - targetX
+                    targetY = vp.Y
+                end
+
+                targetX = math.clamp(targetX, 0, vp.X)
+                targetY = math.clamp(targetY, 0, vp.Y)
+
+                local line = getOrCreateTracer(player)
+                if line then
+                    line.From = origin
+                    line.To = Vector2.new(targetX, targetY)
+                    line.Color = activeColors[roleKey] or activeColors.dead
+                    line.Visible = true
                 end
             else
                 hideTracer(player)
@@ -656,17 +669,13 @@ checkAndTrackGunDrop = function(obj)
 end
 
 --// SERVER DATA SYNC & STRICT EVENT PARSER
-local function applyPlayerDataTable(data, isResetEvent)
+local function applyPlayerDataTable(data, isFullRoundReset)
     if type(data) ~= "table" then
         return
     end
 
-    if isResetEvent then
-        clearRoleCache("Event reset")
-    else
-        -- En actualizaciones parciales, limpiamos marcas de eventos previas y reconstruimos desde el payload
-        table.clear(roleCache.inEvent)
-        table.clear(roleCache.dead)
+    if isFullRoundReset then
+        clearRoleCache("Full round snapshot")
     end
 
     hasReceivedRoundData = true
@@ -688,7 +697,6 @@ local function applyPlayerDataTable(data, isResetEvent)
             elseif playerData.Role then
                 assignRoleFromEvent(nameStr, playerData.Role)
             else
-                -- Si aparece en el evento sin estar muerto ni tener rol explícito, está activo en ronda como Innocent
                 roleCache.inEvent[nameStr] = true
                 roleCache.dead[nameStr] = nil
                 if not roleCache.roles[nameStr] or roleCache.roles[nameStr] == "Dead" then
@@ -775,38 +783,50 @@ local function refreshAllVisualsInternal()
     end
 end
 
---// CONTINUOUS EVENT HOOKING
+--// MM2 ROLE & ROUND EVENTS WHITELIST
+local ROUND_START_EVENTS = {
+    RoleSelect = true,
+    ShowRoleSelect = true,
+    ShowRoleSelectNew = true,
+    RoundStart = true,
+}
+
+local ROUND_END_EVENTS = {
+    GameOver = true,
+    RoundEndFade = true,
+}
+
+local ROLE_SYNC_EVENTS = {
+    Fade = true,
+    PlayerDataChanged = true,
+    UpdatePlayerData = true,
+}
+
 local function hookSingleRemote(remote)
     if not remote or hookedRemotes[remote] then
         return
     end
 
     if remote:IsA("RemoteEvent") then
-        hookedRemotes[remote] = true
         local eventName = remote.Name
+        if not ROUND_START_EVENTS[eventName]
+            and not ROUND_END_EVENTS[eventName]
+            and not ROLE_SYNC_EVENTS[eventName] then
+            return
+        end
 
-        local roundStartEvents = {
-            RoleSelect = true,
-            ShowRoleSelect = true,
-            ShowRoleSelectNew = true,
-            RoundStart = true,
-        }
-
-        local roundEndEvents = {
-            GameOver = true,
-            RoundEndFade = true,
-        }
+        hookedRemotes[remote] = true
 
         local conn = remote.OnClientEvent:Connect(function(...)
             local args = { ... }
 
-            if roundEndEvents[eventName] then
+            if ROUND_END_EVENTS[eventName] then
                 markRoundEnded()
                 refreshAllVisualsInternal()
                 return
             end
 
-            if roundStartEvents[eventName] then
+            if ROUND_START_EVENTS[eventName] then
                 clearRoleCache(eventName)
                 hasReceivedRoundData = true
                 roundActive = true
@@ -816,14 +836,14 @@ local function hookSingleRemote(remote)
             local parsedAnyTable = false
             for _, value in ipairs(args) do
                 if type(value) == "table" then
-                    applyPlayerDataTable(value, roundStartEvents[eventName] == true)
+                    applyPlayerDataTable(value, ROUND_START_EVENTS[eventName] == true)
                     parsedAnyTable = true
                 end
             end
 
-            if not parsedAnyTable and (roundStartEvents[eventName] or eventName == "Fade" or eventName == "PlayerDataChanged") then
+            if not parsedAnyTable and (ROUND_START_EVENTS[eventName] or ROLE_SYNC_EVENTS[eventName]) then
                 task.delay(0.15, function()
-                    syncFromServerData(roundStartEvents[eventName] == true)
+                    syncFromServerData(ROUND_START_EVENTS[eventName] == true)
                 end)
             end
         end)
@@ -848,6 +868,7 @@ function ESPModule:SetEnabled(state)
         for drop in pairs(trackedGunDrops) do
             clearESP(drop)
         end
+        destroyAllTracers()
     else
         syncFromServerData(false)
         refreshAllVisualsInternal()
@@ -1046,6 +1067,7 @@ function ESPModule:Init()
     end
 
     isInitialized = true
+    espEnabled = false
 
     for _, obj in ipairs(Workspace:GetDescendants()) do
         checkAndTrackGunDrop(obj)
@@ -1117,6 +1139,10 @@ function ESPModule:Init()
         end
         if espEnabled and activeOptions.Tracer then
             updateTracers()
+        else
+            for _, player in ipairs(Players:GetPlayers()) do
+                hideTracer(player)
+            end
         end
     end)
 
@@ -1133,14 +1159,14 @@ function ESPModule:Init()
 
     task.spawn(function()
         while isInitialized do
-            if not roundEnded then
+            if espEnabled and not roundEnded then
                 syncFromServerData(false)
             end
-            task.wait(DEFAULT_CONFIG.FallbackInterval)
+            task.wait(DEFAULT_CONFIG.SyncInterval)
         end
     end)
 
-    print("[ESP] Module V2.4 initialized (Strict Event Presence).")
+    print("[ESP] Module V2.6 initialized (Full MM2 Role Hooks).")
 end
 
 function ESPModule:Destroy()
@@ -1149,6 +1175,7 @@ function ESPModule:Destroy()
     end
 
     isInitialized = false
+    espEnabled = false
     disconnect(renderConnection)
     renderConnection = nil
     destroyAllTracers()
