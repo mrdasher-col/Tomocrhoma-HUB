@@ -75,9 +75,11 @@ function better_https.executeexternal(url, download)
             end
         end
     
-  ¡
+  
    
 end
+
+print("[Better Https] Maded By Dasher loadaded successfully! :3")
 
 return better_https
 
