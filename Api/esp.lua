@@ -1,5 +1,6 @@
 --[[
-    ESP MODULE | MM2 (V2.2 - Event-Driven, Zero Flicker)
+    ESP MODULE | MM2 (V2.3)
+    Continuous Event Hooks + Inventory Fallback + Torso Laser + Box ESP
 ]]
 
 local ESPModule = {}
@@ -9,19 +10,28 @@ ESPModule.__index = ESPModule
 local Players = game:GetService("Players")
 local Workspace = game:GetService("Workspace")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
 
 local LocalPlayer = Players.LocalPlayer
+local Camera = Workspace.CurrentCamera
+
+Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+    if Workspace.CurrentCamera then
+        Camera = Workspace.CurrentCamera
+    end
+end)
 
 --// DEFAULT CONFIG
 local DEFAULT_CONFIG = {
-    UpdateInterval = 0.25,
-    TimerInterval = 0.5,
+    UpdateInterval = 0.20,
+    FallbackInterval = 0.75,
 
     FillTransparency = 0.50,
     OutlineTransparency = 0.0,
 
     HighlightTag = "_WH",
     BillboardTag = "_WBB",
+    BoxAdornmentTag = "_WBOX",
 
     InventoryFallback = true,
     GunESP = true,
@@ -46,7 +56,7 @@ local DEFAULT_COLORS = {
 local roleCache = {
     generation = 0,
     roles = {},          -- [playerName] = "Murderer" | "Sheriff" | "Hero" | "Innocent"
-    fromEvent = {},      -- [playerName] = true (rol confirmado por evento, no pisar por inventario)
+    fromEvent = {},      -- [playerName] = true
     dead = {},           -- [playerName] = true
     sheriffName = nil,
     murdererName = nil,
@@ -55,16 +65,19 @@ local roleCache = {
 
 local trackedPlayers = {}
 local trackedGunDrops = {}
+local hookedRemotes = {}
+local tracerLines = {} -- [player] = Drawing line
+
 local playerConnections = {}
 local globalConnections = {}
 local sheriffDeathConnection = nil
+local renderConnection = nil
 
 local espEnabled = true
 local inventoryFallbackEnabled = DEFAULT_CONFIG.InventoryFallback
 local roundActive = true
 local roundEnded = false
 local isInitialized = false
-local fadeFallbackToken = 0
 
 local getPlayerDataRemote = nil
 
@@ -91,11 +104,14 @@ local activeFillTransparency = DEFAULT_CONFIG.FillTransparency
 local activeOutlineTransparency = DEFAULT_CONFIG.OutlineTransparency
 local activeRoleFilter = nil
 
+local hasDrawingLib = (type(Drawing) == "table" and type(Drawing.new) == "function")
+
 -- Forward declarations
 local updatePlayer
 local checkAndTrackGunDrop
 local watchSheriffDeath
 local syncFromServerData
+local recoverFromInventory
 
 --// HELPERS
 local function disconnect(connection)
@@ -141,7 +157,117 @@ local function canonicalRoleName(roleName)
     return "Innocent"
 end
 
---// CACHE MANAGEMENT
+local function getTorsoPart(character)
+    if not character then
+        return nil
+    end
+    return character:FindFirstChild("UpperTorso")
+        or character:FindFirstChild("Torso")
+        or character:FindFirstChild("HumanoidRootPart")
+        or character:FindFirstChild("Head")
+end
+
+--// TRACER / LASER LINE (DRAWING API)
+local function getOrCreateTracer(player)
+    if not hasDrawingLib then
+        return nil
+    end
+    if tracerLines[player] then
+        return tracerLines[player]
+    end
+
+    local ok, line = pcall(function()
+        local l = Drawing.new("Line")
+        l.Visible = false
+        l.Thickness = 1.75
+        l.Transparency = 1
+        return l
+    end)
+
+    if ok and line then
+        tracerLines[player] = line
+        return line
+    end
+    return nil
+end
+
+local function hideTracer(player)
+    local line = tracerLines[player]
+    if line then
+        pcall(function()
+            line.Visible = false
+        end)
+    end
+end
+
+local function destroyAllTracers()
+    for player, line in pairs(tracerLines) do
+        pcall(function()
+            line.Visible = false
+            line:Remove()
+        end)
+        tracerLines[player] = nil
+    end
+end
+
+local function updateTracers()
+    if not hasDrawingLib then
+        return
+    end
+
+    local cam = Workspace.CurrentCamera
+    if not cam then
+        return
+    end
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player == LocalPlayer then
+            hideTracer(player)
+        else
+            local shouldShow = espEnabled and activeOptions.Tracer and player.Character ~= nil
+            if shouldShow then
+                local roleKey = (function()
+                    -- Reutiliza la lógica de estado vivo/muerto y rol
+                    if roundEnded or roleCache.dead[player.Name] == true then
+                        return "dead"
+                    end
+                    local hum = player.Character:FindFirstChildOfClass("Humanoid")
+                    if hum and hum.Health <= 0 then
+                        return "dead"
+                    end
+                    return normalizeRoleKey(roleCache.roles[player.Name] or "Innocent")
+                end)()
+
+                if activeRoleFilter and activeRoleFilter[roleKey] ~= true then
+                    shouldShow = false
+                end
+
+                local torso = shouldShow and getTorsoPart(player.Character) or nil
+                if torso then
+                    local screenPos, onScreen = cam:WorldToViewportPoint(torso.Position)
+                    if onScreen and screenPos.Z > 0 then
+                        local line = getOrCreateTracer(player)
+                        if line then
+                            local origin = Vector2.new(cam.ViewportSize.X * 0.5, cam.ViewportSize.Y)
+                            line.From = origin
+                            line.To = Vector2.new(screenPos.X, screenPos.Y)
+                            line.Color = activeColors[roleKey] or activeColors.innocent
+                            line.Visible = true
+                        end
+                    else
+                        hideTracer(player)
+                    end
+                else
+                    hideTracer(player)
+                end
+            else
+                hideTracer(player)
+            end
+        end
+    end
+end
+
+--// CACHE & ALIVE/DEAD STATE
 local function clearRoleCache(reason)
     roleCache.generation += 1
     table.clear(roleCache.roles)
@@ -167,6 +293,25 @@ local function markAllPlayersDeadOnRoundEnd()
     for _, player in ipairs(Players:GetPlayers()) do
         if player ~= LocalPlayer then
             roleCache.dead[player.Name] = true
+        end
+    end
+end
+
+local function setPlayerAliveState(player, alive)
+    if not player then
+        return
+    end
+    if alive then
+        if not roundEnded then
+            roleCache.dead[player.Name] = nil
+            if roleCache.sheriffName == player.Name then
+                roleCache.sheriffDead = false
+            end
+        end
+    else
+        roleCache.dead[player.Name] = true
+        if roleCache.sheriffName == player.Name then
+            roleCache.sheriffDead = true
         end
     end
 end
@@ -199,7 +344,7 @@ local function assignRole(playerName, role, isFromEvent)
     end
 end
 
---// VISUALS
+--// VISUALS (HIGHLIGHT + BOX + BILLBOARD)
 local function getBillboardPart(target)
     if not target then
         return nil
@@ -231,7 +376,8 @@ local function clearESP(target)
 
         for _, obj in ipairs(container:GetChildren()) do
             if obj.Name == DEFAULT_CONFIG.HighlightTag
-                or obj.Name == DEFAULT_CONFIG.BillboardTag then
+                or obj.Name == DEFAULT_CONFIG.BillboardTag
+                or obj.Name == DEFAULT_CONFIG.BoxAdornmentTag then
                 obj:Destroy()
             end
         end
@@ -283,6 +429,39 @@ local function applyHighlight(target, color)
     highlight.Parent = target
 
     return highlight
+end
+
+local function applyBoxESP(character, color)
+    if not character or not character.Parent then
+        return
+    end
+
+    local root = getTorsoPart(character)
+    if not root or not activeOptions.Box then
+        local existing = character:FindFirstChild(DEFAULT_CONFIG.BoxAdornmentTag)
+        if existing then
+            existing:Destroy()
+        end
+        return
+    end
+
+    local box = character:FindFirstChild(DEFAULT_CONFIG.BoxAdornmentTag)
+    if not box or not box:IsA("BoxHandleAdornment") then
+        if box then
+            box:Destroy()
+        end
+        box = Instance.new("BoxHandleAdornment")
+        box.Name = DEFAULT_CONFIG.BoxAdornmentTag
+        box.Adornee = root
+        box.AlwaysOnTop = true
+        box.ZIndex = 5
+        box.Size = Vector3.new(4, 5.5, 2.5)
+        box.Parent = character
+    end
+
+    box.Adornee = root
+    box.Color3 = color
+    box.Transparency = math.clamp(activeFillTransparency, 0.15, 0.85)
 end
 
 local function applyBillboard(target, text, color)
@@ -415,7 +594,6 @@ watchSheriffDeath = function(player)
 
             roleCache.sheriffDead = true
             roleCache.dead[player.Name] = true
-            print("[ESP] Sheriff died:", player.Name)
 
             for _, target in ipairs(Players:GetPlayers()) do
                 task.spawn(updatePlayer, target)
@@ -477,18 +655,20 @@ updatePlayer = function(player)
 
     if not espEnabled then
         clearESP(character)
+        hideTracer(player)
         return
     end
 
     local roleKey = resolveEffectiveRoleKey(player)
     if not isRoleAllowedByFilter(roleKey) then
         clearESP(character)
+        hideTracer(player)
         return
     end
 
-    local root = character:FindFirstChild("HumanoidRootPart")
+    local torso = getTorsoPart(character)
     local head = character:FindFirstChild("Head")
-    if not root or not head then
+    if not torso or not head then
         return
     end
 
@@ -496,6 +676,7 @@ updatePlayer = function(player)
     local labelText = player.DisplayName .. " [" .. canonicalRoleName(roleKey) .. "]"
 
     applyHighlight(character, color)
+    applyBoxESP(character, color)
     applyBillboard(head, labelText, color)
 end
 
@@ -612,23 +793,34 @@ syncFromServerData = function(forceClear)
     return false
 end
 
---// INVENTORY FALLBACK (SOLO PARA QUIENES NO TIENEN ROL POR EVENTO)
-local function recoverUnknownRoles()
-    if not inventoryFallbackEnabled or roundEnded or not roundActive then
+--// CONTINUOUS INVENTORY FALLBACK
+recoverFromInventory = function()
+    if not inventoryFallbackEnabled or roundEnded then
         return
     end
 
     for _, player in ipairs(Players:GetPlayers()) do
-        if player ~= LocalPlayer and not roleCache.fromEvent[player.Name] and not isPlayerMarkedDead(player) then
-            local invRole = getInventoryRole(player)
+        if player ~= LocalPlayer then
+            local character = player.Character
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 
-            if invRole == "Murderer" and roleCache.roles[player.Name] ~= "Murderer" then
-                assignRole(player.Name, "Murderer", false)
-            elseif invRole == "Gun" then
-                if roleCache.sheriffDead then
-                    roleCache.roles[player.Name] = "Hero"
-                elseif not roleCache.sheriffName then
-                    assignRole(player.Name, "Sheriff", false)
+            if humanoid and humanoid.Health > 0 and roleCache.dead[player.Name] and not roundEnded then
+                setPlayerAliveState(player, true)
+            end
+
+            if not isPlayerMarkedDead(player) then
+                local invRole = getInventoryRole(player)
+
+                if invRole == "Murderer" and roleCache.roles[player.Name] ~= "Murderer" then
+                    assignRole(player.Name, "Murderer", false)
+                elseif invRole == "Gun" then
+                    if roleCache.sheriffDead then
+                        if roleCache.roles[player.Name] ~= "Sheriff" and roleCache.roles[player.Name] ~= "Murderer" then
+                            roleCache.roles[player.Name] = "Hero"
+                        end
+                    elseif not roleCache.sheriffName then
+                        assignRole(player.Name, "Sheriff", false)
+                    end
                 end
             end
         end
@@ -636,6 +828,32 @@ local function recoverUnknownRoles()
 end
 
 --// PLAYER HOOK & VISUAL REFRESH
+local function hookCharacterHumanoid(player, character)
+    local humanoid = character:FindFirstChildOfClass("Humanoid") or character:WaitForChild("Humanoid", 5)
+    if not humanoid then
+        return
+    end
+
+    local connections = playerConnections[player] or {}
+    disconnect(connections.humanoidDied)
+    disconnect(connections.humanoidHealth)
+    playerConnections[player] = connections
+
+    connections.humanoidDied = humanoid.Died:Connect(function()
+        setPlayerAliveState(player, false)
+        updatePlayer(player)
+    end)
+
+    connections.humanoidHealth = humanoid.HealthChanged:Connect(function(health)
+        if health <= 0 then
+            setPlayerAliveState(player, false)
+        elseif not roundEnded then
+            setPlayerAliveState(player, true)
+        end
+        updatePlayer(player)
+    end)
+end
+
 local function hookPlayer(player)
     if player == LocalPlayer or playerConnections[player] then
         return
@@ -645,16 +863,19 @@ local function hookPlayer(player)
     playerConnections[player] = connections
 
     connections.characterAdded = player.CharacterAdded:Connect(function(character)
-        task.wait(0.2)
         trackedPlayers[player] = { character = character }
         if not roundEnded then
-            roleCache.dead[player.Name] = nil
+            setPlayerAliveState(player, true)
         end
-        updatePlayer(player)
+        task.spawn(hookCharacterHumanoid, player, character)
+        task.delay(0.15, function()
+            updatePlayer(player)
+        end)
     end)
 
     connections.characterRemoving = player.CharacterRemoving:Connect(function(character)
         clearESP(character)
+        hideTracer(player)
         if trackedPlayers[player] and trackedPlayers[player].character == character then
             trackedPlayers[player] = nil
         end
@@ -662,6 +883,7 @@ local function hookPlayer(player)
 
     if player.Character then
         trackedPlayers[player] = { character = player.Character }
+        task.spawn(hookCharacterHumanoid, player, player.Character)
         task.spawn(updatePlayer, player)
     end
 end
@@ -674,6 +896,74 @@ local function refreshAllVisualsInternal()
     for drop in pairs(trackedGunDrops) do
         refreshGunDropVisual(drop)
     end
+
+    if not activeOptions.Tracer or not espEnabled then
+        destroyAllTracers()
+    end
+end
+
+--// CONTINUOUS EVENT HOOKING
+local function hookSingleRemote(remote)
+    if not remote or hookedRemotes[remote] then
+        return
+    end
+
+    if remote:IsA("RemoteEvent") then
+        hookedRemotes[remote] = true
+        local eventName = remote.Name
+
+        local roundStartEvents = {
+            RoleSelect = true,
+            ShowRoleSelect = true,
+            ShowRoleSelectNew = true,
+            RoundStart = true,
+        }
+
+        local roundEndEvents = {
+            GameOver = true,
+            RoundEndFade = true,
+        }
+
+        local conn = remote.OnClientEvent:Connect(function(...)
+            local args = { ... }
+
+            if roundEndEvents[eventName] then
+                markAllPlayersDeadOnRoundEnd()
+                refreshAllVisualsInternal()
+                return
+            end
+
+            if roundStartEvents[eventName] then
+                clearRoleCache(eventName)
+                roundActive = true
+                roundEnded = false
+            elseif eventName == "Fade" and roundEnded then
+                clearRoleCache("Fade after RoundEnd")
+                roundActive = true
+                roundEnded = false
+            end
+
+            local parsedAnyTable = false
+            for _, value in ipairs(args) do
+                if type(value) == "table" then
+                    applyPlayerDataTable(value, roundStartEvents[eventName] == true, true)
+                    parsedAnyTable = true
+                end
+            end
+
+            if not parsedAnyTable and (roundStartEvents[eventName] or eventName == "Fade" or eventName == "PlayerDataChanged") and not roundEnded then
+                task.delay(0.15, function()
+                    if not roundEnded then
+                        syncFromServerData(roundStartEvents[eventName] == true)
+                    end
+                end)
+            end
+        end)
+
+        table.insert(globalConnections, conn)
+    elseif remote:IsA("RemoteFunction") and remote.Name == "GetPlayerData" then
+        getPlayerDataRemote = remote
+    end
 end
 
 --// PUBLIC API
@@ -685,6 +975,7 @@ function ESPModule:SetEnabled(state)
             if player.Character then
                 clearESP(player.Character)
             end
+            hideTracer(player)
         end
         for drop in pairs(trackedGunDrops) do
             clearESP(drop)
@@ -746,6 +1037,9 @@ function ESPModule:SetOption(optionName, value)
         activeOptions.Box = value == true
     elseif optionName == "Tracer" then
         activeOptions.Tracer = value == true
+        if not activeOptions.Tracer then
+            destroyAllTracers()
+        end
     elseif optionName == "Inspector" then
         activeOptions.Inspector = value == true
     elseif optionName == "InventoryFallback" then
@@ -874,11 +1168,13 @@ function ESPModule:Init()
 
     isInitialized = true
 
+    -- GunDrops existentes y nuevos
     for _, obj in ipairs(Workspace:GetDescendants()) do
         checkAndTrackGunDrop(obj)
     end
     table.insert(globalConnections, Workspace.DescendantAdded:Connect(checkAndTrackGunDrop))
 
+    -- Jugadores existentes y nuevos
     for _, player in ipairs(Players:GetPlayers()) do
         hookPlayer(player)
     end
@@ -894,6 +1190,13 @@ function ESPModule:Init()
 
         if trackedPlayers[player] then
             clearESP(trackedPlayers[player].character)
+        end
+        hideTracer(player)
+        if tracerLines[player] then
+            pcall(function()
+                tracerLines[player]:Remove()
+            end)
+            tracerLines[player] = nil
         end
 
         playerConnections[player] = nil
@@ -913,108 +1216,36 @@ function ESPModule:Init()
         end
     end))
 
+    -- Hook continuo de eventos en ReplicatedStorage (incluyendo remotes añadidos tarde)
     task.spawn(function()
         local remotes = ReplicatedStorage:WaitForChild("Remotes", 10)
         local gameplay = remotes and remotes:WaitForChild("Gameplay", 10)
 
-        if not gameplay then
-            warn("[ESP] Gameplay remotes not found.")
-            return
-        end
-
-        local candidate = gameplay:FindFirstChild("GetPlayerData")
-            or ReplicatedStorage:FindFirstChild("GetPlayerData", true)
-        if candidate and candidate:IsA("RemoteFunction") then
-            getPlayerDataRemote = candidate
-        end
-
-        local roundStartEvents = {
-            RoleSelect = true,
-            ShowRoleSelect = true,
-            ShowRoleSelectNew = true,
-            RoundStart = true,
-        }
-
-        local roundEndEvents = {
-            GameOver = true,
-            RoundEndFade = true,
-        }
-
-        local allEvents = {
-            "Fade",
-            "RoundStart",
-            "RoleSelect",
-            "ShowRoleSelect",
-            "ShowRoleSelectNew",
-            "PlayerDataChanged",
-            "RoundEndFade",
-            "GameOver",
-        }
-
-        for _, eventName in ipairs(allEvents) do
-            local remote = gameplay:FindFirstChild(eventName)
-            if remote and remote:IsA("RemoteEvent") then
-                local conn = remote.OnClientEvent:Connect(function(...)
-                    local args = { ... }
-
-                    -- Fin de ronda: marcar a todos como Dead una sola vez
-                    if roundEndEvents[eventName] then
-                        markAllPlayersDeadOnRoundEnd()
-                        refreshAllVisualsInternal()
-                        return
-                    end
-
-                    -- Nueva ronda / selección de rol: limpiar caché y activar ronda
-                    if roundStartEvents[eventName] then
-                        clearRoleCache(eventName)
-                        roundActive = true
-                        roundEnded = false
-                    elseif eventName == "Fade" then
-                        -- Fade puede ser inicio o transición; si ya estaba en fin de ronda, limpiamos para la nueva
-                        if roundEnded then
-                            clearRoleCache("Fade after RoundEnd")
-                            roundActive = true
-                            roundEnded = false
-                        end
-
-                        if activeOptions.SmartRound and inventoryFallbackEnabled then
-                            fadeFallbackToken += 1
-                            local token = fadeFallbackToken
-                            task.delay(14, function()
-                                if token == fadeFallbackToken and isInitialized and espEnabled and not roundEnded then
-                                    if not syncFromServerData(false) then
-                                        recoverUnknownRoles()
-                                    end
-                                    refreshAllVisualsInternal()
-                                end
-                            end)
-                        end
-                    end
-
-                    local parsedAnyTable = false
-                    for _, value in ipairs(args) do
-                        if type(value) == "table" then
-                            applyPlayerDataTable(value, roundStartEvents[eventName] == true, true)
-                            parsedAnyTable = true
-                        end
-                    end
-
-                    if not parsedAnyTable and (roundStartEvents[eventName] or eventName == "Fade") and not roundEnded then
-                        task.delay(0.2, function()
-                            if not roundEnded then
-                                syncFromServerData(roundStartEvents[eventName] == true)
-                            end
-                        end)
-                    end
-                end)
-
-                table.insert(globalConnections, conn)
+        local function scanContainer(container)
+            if not container then
+                return
             end
+            for _, desc in ipairs(container:GetDescendants()) do
+                hookSingleRemote(desc)
+            end
+            table.insert(globalConnections, container.DescendantAdded:Connect(hookSingleRemote))
         end
 
+        scanContainer(gameplay or remotes or ReplicatedStorage)
         syncFromServerData(true)
     end)
 
+    -- Renderizado de láser desde el torso por frame
+    renderConnection = RunService.RenderStepped:Connect(function()
+        if not isInitialized then
+            return
+        end
+        if espEnabled and activeOptions.Tracer then
+            updateTracers()
+        end
+    end)
+
+    -- Loop de actualización de visuales y estado vivo/muerto
     task.spawn(function()
         while isInitialized do
             if espEnabled then
@@ -1026,16 +1257,18 @@ function ESPModule:Init()
         end
     end)
 
+    -- Loop continuo de fallback de inventario y sincronización
     task.spawn(function()
         while isInitialized do
-            if not roundEnded and roundActive then
-                recoverUnknownRoles()
+            if not roundEnded then
+                recoverFromInventory()
+                syncFromServerData(false)
             end
-            task.wait(DEFAULT_CONFIG.TimerInterval)
+            task.wait(DEFAULT_CONFIG.FallbackInterval)
         end
     end)
 
-    print("[ESP] Module V2.2 initialized.")
+    print("[ESP] Module V2.3 initialized.")
 end
 
 function ESPModule:Destroy()
@@ -1044,7 +1277,9 @@ function ESPModule:Destroy()
     end
 
     isInitialized = false
-    fadeFallbackToken += 1
+    disconnect(renderConnection)
+    renderConnection = nil
+    destroyAllTracers()
 
     for _, player in ipairs(Players:GetPlayers()) do
         if player.Character then
@@ -1067,7 +1302,7 @@ function ESPModule:Destroy()
     end
 
     disconnect(sheriffDeathConnection)
-
+    table.clear(hookedRemotes)
     table.clear(playerConnections)
     table.clear(globalConnections)
     table.clear(trackedPlayers)
