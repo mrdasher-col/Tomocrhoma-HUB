@@ -1,10 +1,242 @@
+
 --[[
-    ESP MODULE | MM2 (Updated)
-    Role ESP + Inventory Recovery + Round Detection + UI Adapter
+
+    ▄▄▄  ▄▄▄                                                           ▄▄▄▄▄
+   █▀██  ██                     █▄                                █▄  ██▀▀▀██
+     ██  ██                    ▄██▄                            ▀▀▄██▄    ▄██▀
+     ██████   ▄███▄▀█▄ █▄ ██▀   ██ ▄███▄   ██ ██ ▄██▀█ ▄█▀█▄   ██ ██    ██
+     ██  ██   ██ ██ ██▄██▄██    ██ ██ ██   ██ ██ ▀███▄ ██▄█▀   ██ ██
+   ▀██▀  ▀██▄▄▀███▀  ▀██▀██▀   ▄██▄▀███▀  ▄▀██▀██▄▄██▀▄▀█▄▄▄  ▄██▄██    ██
+
+
+               ESP MODULE | DOCUMENTATION
+
+Your script returns a module called ESPModule.
+It provides player ESP, role detection, inventory fallback,
+Sheriff death detection and round timer monitoring.
+
+------------------------------------------------------------
+
+1. IMPORT
+
+Using a ModuleScript:
+
+local ESPModule = require(path.To.ESPModule)
+
+Or using a hosted Lua source:
+
+local ESPModule = loadstring(
+    game:HttpGet("YOUR_RAW_SCRIPT_URL")
+)()
+
+------------------------------------------------------------
+
+2. INITIALIZATION
+
+Initialize the module:
+
+ESPModule:Init()
+
+The module automatically starts:
+
+- Player ESP updates.
+- Role detection through game events.
+- GunDrop tracking.
+- Round timer monitoring.
+- Inventory role recovery.
+
+------------------------------------------------------------
+
+3. ESP TOGGLE
+
+Enable or disable player ESP:
+
+ESPModule:SetEnabled(true)
+
+ESPModule:SetEnabled(false)
+
+Check current state:
+
+local enabled = ESPModule:IsEnabled()
+
+------------------------------------------------------------
+
+4. INVENTORY FALLBACK TOGGLE
+
+Enable or disable automatic inventory scanning.
+
+ESPModule:SetInventoryFallback(true)
+
+ESPModule:SetInventoryFallback(false)
+
+Check current state:
+
+local enabled = ESPModule:IsInventoryFallbackEnabled()
+
+Inventory detection:
+
+- Gun prefix  -> Sheriff / Hero inference.
+- Knife prefix -> Murderer.
+
+Inventory scanning runs every 5 seconds.
+
+------------------------------------------------------------
+
+5. ROLE FUNCTIONS
+
+Get a player's registered role:
+
+local role = ESPModule:GetPlayerRole("PlayerName")
+
+Possible returned roles:
+
+- Innocent
+- Sheriff
+- Murderer
+- Hero
+
+Check whether a player has a gun:
+
+local hasGun = ESPModule:HasGun("PlayerName")
+
+You can also pass a Player instance:
+
+local hasGun = ESPModule:HasGun(
+    game.Players.PlayerName
+)
+
+------------------------------------------------------------
+
+6. ROUND DETECTION
+
+Check whether the round is active:
+
+local active = ESPModule:IsRoundActive()
+
+The module monitors:
+
+Workspace.RoundTimerPart
+
+It recursively searches for the TextLabel named "Timer".
+
+Every 5 seconds:
+
+- Changed timer text -> Round considered active.
+- Unchanged timer text -> Round considered paused.
+- Paused round -> Stored roles are cleared.
+- New role event -> Roles are registered again.
+
+------------------------------------------------------------
+
+7. SHERIFF / HERO DETECTION
+
+The module monitors the Sheriff's Humanoid.Died event.
+
+When the Sheriff dies:
+
+- Sheriff death state is activated.
+- Hero detection becomes available.
+- Gun holders can be identified as Hero.
+
+------------------------------------------------------------
+
+8. DESTROY
+
+Completely stop the module:
+
+ESPModule:Destroy()
+
+This disconnects registered connections,
+clears tracked ESP objects and resets internal data.
+
+------------------------------------------------------------
+
+9. COMPLETE EXAMPLE (NO UI)
+
+local ESPModule = require(path.To.ESPModule)
+
+ESPModule:Init()
+
+-- Enable ESP
+ESPModule:SetEnabled(true)
+
+-- Enable inventory fallback
+ESPModule:SetInventoryFallback(true)
+
+-- Check player role
+print(ESPModule:GetPlayerRole("PlayerName"))
+
+-- Check gun possession
+print(ESPModule:HasGun("PlayerName"))
+
+-- Check round state
+print(ESPModule:IsRoundActive())
+
+-- Disable ESP
+ESPModule:SetEnabled(false)
+
+-- Stop everything
+-- ESPModule:Destroy()
+
+------------------------------------------------------------
+
+10. KEYBIND EXAMPLE
+
+local UserInputService =
+    game:GetService("UserInputService")
+
+UserInputService.InputBegan:Connect(function(input, processed)
+    if processed then return end
+
+    if input.KeyCode == Enum.KeyCode.V then
+
+        local newState = not ESPModule:IsEnabled()
+
+        ESPModule:SetEnabled(newState)
+
+        print("ESP Enabled:", newState)
+
+    elseif input.KeyCode == Enum.KeyCode.B then
+
+        local newState =
+            not ESPModule:IsInventoryFallbackEnabled()
+
+        ESPModule:SetInventoryFallback(newState)
+
+        print("Inventory Fallback:", newState)
+    end
+end)
+
+---NOTE---
+
+I Wish everyone can enjoin this MM2 ESP and please PLEASE dont steal it or i need to obfuscate EVERY
+CODE.
+
+--------- I wish U a merry crhismas!
+
+
+                                                                
+    ▄▄▄                    ▄▄▄▄▄▄
+   ██▀▀█▄                 █▀██▀▀██              █▄
+   ██ ▄█▀                   ██   ██             ██          ▄
+   ██▀▀█▄ ██ ██             ██   ██ ▄▀▀█▄ ▄██▀█ ████▄ ▄█▀█▄ ████▄
+ ▄ ██  ▄█ ██▄██   ▀▀▀▀    ▄ ██   ██ ▄█▀██ ▀███▄ ██ ██ ██▄█▀ ██
+ ▀██████▀▄▄▀██▀           ▀██▀███▀ ▄▀█▄███▄▄██▀▄██ ██▄▀█▄▄▄▄█▀
+            ██
+          ▀▀▀
+
+                         END OF DOCUMENTATION
+
+]]
+
+
+
+--[[
+    ESP MODULE | MM2
+    Role ESP + Inventory Recovery + Round Detection
 ]]
 
 local ESPModule = {}
-ESPModule.__index = ESPModule
 
 --// SERVICES
 local Players = game:GetService("Players")
@@ -13,8 +245,8 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local LocalPlayer = Players.LocalPlayer
 
---// DEFAULT CONFIGURATION
-local DEFAULT_CONFIG = {
+--// CONFIGURATION
+local CONFIG = {
     UpdateInterval = 0.5,
     TimerInterval = 0.5,
 
@@ -25,22 +257,16 @@ local DEFAULT_CONFIG = {
     BillboardTag = "_WBB",
 
     InventoryFallback = true,
-    GunESP = true,
-    Outline = true,
-    Box = false,
-    Tracer = false,
-    Inspector = true,
-    SmartRound = true,
 }
 
---// DEFAULT COLORS (normalized keys: innocent, murder, sheriff, hero, dead, gun)
-local DEFAULT_COLORS = {
-    innocent = Color3.fromRGB(50, 205, 50),
-    murder   = Color3.fromRGB(220, 40, 40),
-    sheriff  = Color3.fromRGB(40, 120, 255),
-    hero     = Color3.fromRGB(255, 255, 0),
-    dead     = Color3.fromRGB(128, 128, 128),
-    gun      = Color3.fromRGB(255, 255, 0),
+--// COLORS
+local COLORS = {
+    Innocent = Color3.fromRGB(50, 205, 50),
+    Sheriff = Color3.fromRGB(40, 120, 255),
+    Hero = Color3.fromRGB(255, 255, 0),
+    Murderer = Color3.fromRGB(220, 40, 40),
+    Ended = Color3.fromRGB(128, 128, 128),
+    GunDrop = Color3.fromRGB(255, 255, 0),
 }
 
 --// STATE
@@ -58,77 +284,11 @@ local lastTimerText = nil
 local timerInitialized = false
 
 local espEnabled = true
-local inventoryFallbackEnabled = DEFAULT_CONFIG.InventoryFallback
+local inventoryFallbackEnabled = CONFIG.InventoryFallback
 local roundActive = true
 local isInitialized = false
-local fadeFallbackToken = 0
 
 local sheriffDeathConnection = nil
-
--- Active visual settings (can be updated via instance methods or module methods)
-local activeOptions = {
-    Outline = DEFAULT_CONFIG.Outline,
-    Box = DEFAULT_CONFIG.Box,
-    Tracer = DEFAULT_CONFIG.Tracer,
-    Inspector = DEFAULT_CONFIG.Inspector,
-    SmartRound = DEFAULT_CONFIG.SmartRound,
-    GunESP = DEFAULT_CONFIG.GunESP,
-}
-
-local activeColors = {
-    innocent = DEFAULT_COLORS.innocent,
-    murder   = DEFAULT_COLORS.murder,
-    sheriff  = DEFAULT_COLORS.sheriff,
-    hero     = DEFAULT_COLORS.hero,
-    dead     = DEFAULT_COLORS.dead,
-    gun      = DEFAULT_COLORS.gun,
-}
-
-local activeFillTransparency = DEFAULT_CONFIG.FillTransparency
-local activeOutlineTransparency = DEFAULT_CONFIG.OutlineTransparency
-
--- nil means show all roles; table { [roleKey] = true } filters to selected roles
-local activeRoleFilter = nil
-
--- Forward declarations
-local updatePlayer
-local checkAndTrackGunDrop
-
---// NORMALIZATION HELPERS
-local function normalizeRoleKey(roleName)
-    if not roleName then
-        return "innocent"
-    end
-
-    local lower = tostring(roleName):lower()
-    if lower == "murderer" or lower == "murder" then
-        return "murder"
-    elseif lower == "sheriff" then
-        return "sheriff"
-    elseif lower == "hero" then
-        return "hero"
-    elseif lower == "dead" then
-        return "dead"
-    elseif lower == "gun" then
-        return "gun"
-    end
-
-    return "innocent"
-end
-
-local function formatDisplayRole(roleName)
-    local key = normalizeRoleKey(roleName)
-    if key == "murder" then
-        return "Murderer"
-    elseif key == "sheriff" then
-        return "Sheriff"
-    elseif key == "hero" then
-        return "Hero"
-    elseif key == "dead" then
-        return "Dead"
-    end
-    return "Innocent"
-end
 
 --// CONNECTION HELPER
 local function disconnect(connection)
@@ -169,8 +329,8 @@ local function clearESP(target)
         end
 
         for _, obj in ipairs(container:GetChildren()) do
-            if obj.Name == DEFAULT_CONFIG.HighlightTag
-                or obj.Name == DEFAULT_CONFIG.BillboardTag then
+            if obj.Name == CONFIG.HighlightTag
+                or obj.Name == CONFIG.BillboardTag then
                 obj:Destroy()
             end
         end
@@ -189,22 +349,12 @@ local function applyHighlight(target, color)
         return
     end
 
-    if not activeOptions.Outline then
-        local existing = target:FindFirstChild(DEFAULT_CONFIG.HighlightTag)
-        if existing then
-            existing:Destroy()
-        end
-        return
-    end
-
-    local highlight = target:FindFirstChild(DEFAULT_CONFIG.HighlightTag)
+    local highlight = target:FindFirstChild(CONFIG.HighlightTag)
 
     if highlight and highlight:IsA("Highlight") then
         highlight.Adornee = target
         highlight.FillColor = color
         highlight.OutlineColor = color
-        highlight.FillTransparency = activeFillTransparency
-        highlight.OutlineTransparency = activeOutlineTransparency
         return highlight
     end
 
@@ -213,15 +363,15 @@ local function applyHighlight(target, color)
     end
 
     highlight = Instance.new("Highlight")
-    highlight.Name = DEFAULT_CONFIG.HighlightTag
+    highlight.Name = CONFIG.HighlightTag
     highlight.Adornee = target
 
     highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
     highlight.FillColor = color
     highlight.OutlineColor = color
 
-    highlight.FillTransparency = activeFillTransparency
-    highlight.OutlineTransparency = activeOutlineTransparency
+    highlight.FillTransparency = CONFIG.FillTransparency
+    highlight.OutlineTransparency = CONFIG.OutlineTransparency
 
     highlight.Parent = target
 
@@ -236,7 +386,7 @@ local function applyBillboard(target, text, color)
         return
     end
 
-    local billboard = part:FindFirstChild(DEFAULT_CONFIG.BillboardTag)
+    local billboard = part:FindFirstChild(CONFIG.BillboardTag)
 
     if billboard and billboard:IsA("BillboardGui") then
         local label = billboard:FindFirstChild("NameLabel")
@@ -254,7 +404,7 @@ local function applyBillboard(target, text, color)
     end
 
     billboard = Instance.new("BillboardGui")
-    billboard.Name = DEFAULT_CONFIG.BillboardTag
+    billboard.Name = CONFIG.BillboardTag
     billboard.Adornee = part
     billboard.AlwaysOnTop = true
     billboard.Size = UDim2.fromOffset(180, 26)
@@ -323,20 +473,6 @@ local function checkPlayerInventoryForGun(player)
     return getInventoryRole(player) == "Gun"
 end
 
-local function isPlayerDead(player)
-    local character = player.Character
-    if not character then
-        return false
-    end
-
-    local humanoid = character:FindFirstChildOfClass("Humanoid")
-    if humanoid and humanoid.Health <= 0 then
-        return true
-    end
-
-    return false
-end
-
 --// SHERIFF DEATH
 local function watchSheriffDeath(player)
     disconnect(sheriffDeathConnection)
@@ -392,52 +528,62 @@ local function watchSheriffDeath(player)
     end)
 end
 
---// EFFECTIVE ROLE RESOLUTION
-local function resolveEffectiveRoleKey(player)
-    if activeOptions.SmartRound and not roundActive then
-        return "dead"
-    end
-
-    if isPlayerDead(player) then
-        return "dead"
+--// ROLE COLOR
+local function getRoleColor(player)
+    if not roundActive then
+        return COLORS.Ended
     end
 
     local role = playerRoles[player.Name] or "Innocent"
-    local key = normalizeRoleKey(role)
 
-    if key == "hero" and not sheriffDead then
-        return "innocent"
+    if role == "Murderer" then
+        return COLORS.Murderer
+    end
+
+    if role == "Sheriff" then
+        return COLORS.Sheriff
+    end
+
+    if role == "Hero" then
+        return sheriffDead and COLORS.Hero or COLORS.Innocent
     end
 
     if checkPlayerInventoryForGun(player) and sheriffDead then
-        return "hero"
+        return COLORS.Hero
     end
 
-    return key
-end
-
-local function isRoleAllowedByFilter(roleKey)
-    if not activeRoleFilter then
-        return true
-    end
-
-    return activeRoleFilter[roleKey] == true
-end
-
---// ROLE COLOR
-local function getRoleColor(player)
-    local roleKey = resolveEffectiveRoleKey(player)
-    return activeColors[roleKey] or activeColors.innocent
+    return COLORS.Innocent
 end
 
 --// ROLE TEXT
 local function getRoleText(player)
-    local roleKey = resolveEffectiveRoleKey(player)
-    return " [" .. formatDisplayRole(roleKey) .. "]"
+    if not roundActive then
+        return " [Ended]"
+    end
+
+    local role = playerRoles[player.Name] or "Innocent"
+
+    if role == "Sheriff" then
+        return " [Sheriff]"
+    end
+
+    if role == "Murderer" then
+        return " [Murderer]"
+    end
+
+    if checkPlayerInventoryForGun(player) and sheriffDead then
+        return " [Hero]"
+    end
+
+    if role == "Hero" and sheriffDead then
+        return " [Hero]"
+    end
+
+    return " [Innocent]"
 end
 
 --// PLAYER UPDATE
-updatePlayer = function(player)
+function updatePlayer(player)
     if not player or player == LocalPlayer then
         return
     end
@@ -449,12 +595,6 @@ updatePlayer = function(player)
     end
 
     if not espEnabled then
-        clearESP(character)
-        return
-    end
-
-    local roleKey = resolveEffectiveRoleKey(player)
-    if not isRoleAllowedByFilter(roleKey) then
         clearESP(character)
         return
     end
@@ -478,22 +618,7 @@ updatePlayer = function(player)
 end
 
 --// GUNDROP TRACKING
-local function refreshGunDropVisual(obj)
-    if not obj or not obj.Parent then
-        return
-    end
-
-    if not espEnabled or not activeOptions.GunESP or not isRoleAllowedByFilter("gun") then
-        clearESP(obj)
-        return
-    end
-
-    local gunColor = activeColors.gun
-    applyHighlight(obj, gunColor)
-    applyBillboard(obj, "GunDrop", gunColor)
-end
-
-checkAndTrackGunDrop = function(obj)
+local function checkAndTrackGunDrop(obj)
     if not obj or not obj.Parent then
         return
     end
@@ -503,12 +628,15 @@ checkAndTrackGunDrop = function(obj)
     end
 
     if trackedGunDrops[obj] then
-        refreshGunDropVisual(obj)
         return
     end
 
     trackedGunDrops[obj] = true
-    refreshGunDropVisual(obj)
+
+    if espEnabled then
+        applyHighlight(obj, COLORS.GunDrop)
+        applyBillboard(obj, "GunDrop", COLORS.GunDrop)
+    end
 
     local connection
 
@@ -596,11 +724,7 @@ end
 
 --// INVENTORY FALLBACK
 local function recoverUnknownRoles()
-    if not inventoryFallbackEnabled then
-        return
-    end
-
-    if activeOptions.SmartRound and not roundActive then
+    if not roundActive or not inventoryFallbackEnabled then
         return
     end
 
@@ -662,11 +786,6 @@ local function clearRoundRoles()
 end
 
 local function checkRoundTimer()
-    if not activeOptions.SmartRound then
-        roundActive = true
-        return
-    end
-
     local timerLabel = getTimerLabel()
 
     if not timerLabel then
@@ -706,18 +825,7 @@ local function checkRoundTimer()
     roundActive = true
 end
 
---// REFRESH VISUALS
-local function refreshAllVisualsInternal()
-    for _, player in ipairs(Players:GetPlayers()) do
-        updatePlayer(player)
-    end
-
-    for drop in pairs(trackedGunDrops) do
-        refreshGunDropVisual(drop)
-    end
-end
-
---// PUBLIC TOGGLES & API
+--// PUBLIC TOGGLES
 
 function ESPModule:SetEnabled(state)
     espEnabled = state == true
@@ -732,8 +840,18 @@ function ESPModule:SetEnabled(state)
         for drop in pairs(trackedGunDrops) do
             clearESP(drop)
         end
+
     else
-        refreshAllVisualsInternal()
+        for _, player in ipairs(Players:GetPlayers()) do
+            updatePlayer(player)
+        end
+
+        for drop in pairs(trackedGunDrops) do
+            if drop and drop.Parent then
+                applyHighlight(drop, COLORS.GunDrop)
+                applyBillboard(drop, "GunDrop", COLORS.GunDrop)
+            end
+        end
     end
 end
 
@@ -775,149 +893,6 @@ end
 
 function ESPModule:IsRoundActive()
     return roundActive
-end
-
-function ESPModule:SetOption(optionName, value)
-    if optionName == "SmartRound" then
-        activeOptions.SmartRound = value == true
-        if not activeOptions.SmartRound then
-            roundActive = true
-        end
-    elseif optionName == "GunESP" then
-        activeOptions.GunESP = value == true
-    elseif optionName == "Outline" then
-        activeOptions.Outline = value == true
-    elseif optionName == "Box" then
-        activeOptions.Box = value == true
-    elseif optionName == "Tracer" then
-        activeOptions.Tracer = value == true
-    elseif optionName == "Inspector" then
-        activeOptions.Inspector = value == true
-    elseif optionName == "InventoryFallback" then
-        inventoryFallbackEnabled = value == true
-    end
-
-    refreshAllVisualsInternal()
-end
-
-function ESPModule:SetColors(colorMap)
-    if type(colorMap) ~= "table" then
-        return
-    end
-
-    for key, color in pairs(colorMap) do
-        if typeof(color) == "Color3" then
-            local normKey = normalizeRoleKey(key)
-            activeColors[normKey] = color
-        end
-    end
-
-    refreshAllVisualsInternal()
-end
-
-function ESPModule:SetTransparency(fillTransparency, outlineTransparency)
-    if type(fillTransparency) == "number" then
-        activeFillTransparency = math.clamp(fillTransparency, 0, 1)
-    end
-    if type(outlineTransparency) == "number" then
-        activeOutlineTransparency = math.clamp(outlineTransparency, 0, 1)
-    end
-
-    refreshAllVisualsInternal()
-end
-
-function ESPModule:SetRoleFilter(filterMapOrList)
-    if type(filterMapOrList) ~= "table" then
-        activeRoleFilter = nil
-        refreshAllVisualsInternal()
-        return
-    end
-
-    local nextFilter = {}
-    local hasAny = false
-
-    -- Support array list { "Innocent", "Murder", ... } or map { innocent = true, ... }
-    if #filterMapOrList > 0 then
-        for _, entry in ipairs(filterMapOrList) do
-            nextFilter[normalizeRoleKey(entry)] = true
-            hasAny = true
-        end
-    else
-        for k, v in pairs(filterMapOrList) do
-            if v == true then
-                nextFilter[normalizeRoleKey(k)] = true
-                hasAny = true
-            end
-        end
-    end
-
-    activeRoleFilter = hasAny and nextFilter or nil
-    refreshAllVisualsInternal()
-end
-
-function ESPModule:RefreshAllVisuals()
-    refreshAllVisualsInternal()
-end
-
-function ESPModule:Start()
-    if not isInitialized then
-        self:Init()
-    end
-    self:SetEnabled(true)
-end
-
-function ESPModule:Stop()
-    self:SetEnabled(false)
-end
-
---// CONSTRUCTOR (for UI integration)
-function ESPModule.new(opts)
-    opts = type(opts) == "table" and opts or {}
-
-    if type(opts.Options) == "table" then
-        for k, v in pairs(opts.Options) do
-            if activeOptions[k] ~= nil then
-                activeOptions[k] = v == true
-            end
-        end
-    end
-
-    if type(opts.OutlineTransparency) == "number" then
-        activeOutlineTransparency = math.clamp(opts.OutlineTransparency, 0, 1)
-    end
-
-    if type(opts.FillTransparency) == "number" then
-        activeFillTransparency = math.clamp(opts.FillTransparency, 0, 1)
-    end
-
-    local instance = setmetatable({
-        RoleFilter = nil,
-    }, ESPModule)
-
-    -- Proxy property reads/writes to internal state
-    return setmetatable({}, {
-        __index = function(_, key)
-            if key == "RoleFilter" then
-                return activeRoleFilter
-            elseif key == "OutlineTransparency" then
-                return activeOutlineTransparency
-            elseif key == "FillTransparency" then
-                return activeFillTransparency
-            end
-            return instance[key] or ESPModule[key]
-        end,
-        __newindex = function(_, key, value)
-            if key == "RoleFilter" then
-                ESPModule:SetRoleFilter(value)
-            elseif key == "OutlineTransparency" then
-                activeOutlineTransparency = math.clamp(tonumber(value) or 0, 0, 1)
-            elseif key == "FillTransparency" then
-                activeFillTransparency = math.clamp(tonumber(value) or 0, 0, 1)
-            else
-                instance[key] = value
-            end
-        end,
-    })
 end
 
 --// INITIALIZATION
@@ -1007,17 +982,6 @@ function ESPModule:Init()
 
             if remote and remote:IsA("RemoteEvent") then
                 local connection = remote.OnClientEvent:Connect(function(...)
-                    if eventName == "Fade" and activeOptions.SmartRound and inventoryFallbackEnabled then
-                        fadeFallbackToken += 1
-                        local currentToken = fadeFallbackToken
-                        task.delay(14, function()
-                            if currentToken == fadeFallbackToken and isInitialized and espEnabled then
-                                recoverUnknownRoles()
-                                refreshAllVisualsInternal()
-                            end
-                        end)
-                    end
-
                     for _, value in ipairs({...}) do
                         if type(value) == "table" then
                             parseRoleData(value)
@@ -1039,7 +1003,7 @@ function ESPModule:Init()
                 end
             end
 
-            task.wait(DEFAULT_CONFIG.UpdateInterval)
+            task.wait(CONFIG.UpdateInterval)
         end
     end)
 
@@ -1052,7 +1016,7 @@ function ESPModule:Init()
                 recoverUnknownRoles()
             end
 
-            task.wait(DEFAULT_CONFIG.TimerInterval)
+            task.wait(CONFIG.TimerInterval)
         end
     end)
 
@@ -1066,7 +1030,6 @@ function ESPModule:Destroy()
     end
 
     isInitialized = false
-    fadeFallbackToken += 1
 
     for _, player in ipairs(Players:GetPlayers()) do
         if player.Character then
@@ -1103,25 +1066,5 @@ function ESPModule:Destroy()
 
     print("[ESP] Module destroyed.")
 end
-
-print([[
-
-_______   ________  ________     
-|\  ___ \ |\   ____\|\   __  \    
-\ \   __/|\ \  \___|\ \  \|\  \   
- \ \  \_|/_\ \_____  \ \   ____\  
-  \ \  \_|\ \|____|\  \ \  \___|  
-   \ \_______\ _______\ \__\      
-    \|_______|\________|\|__|     
-     _____ ______   _____ ______     _______     
-    |\   _ \  _   \|\   _ \  _   \  /  ___  \    
-    \ \  \\\__\ \  \ \  \\\__\ \  \/__/|_/  /|   
-     \ \  \\|__| \  \ \  \\|__| \  \__|//  / /   
-      \ \  \    \ \  \ \  \    \ \  \  /  /_/__  
-       \ \__\    \ \__\ \__\    \ \__\|\________\
-        \|__|     \|__| \|__|     \|__| \|_______|  -By dasher                                                              
-]])
-
-
 
 return ESPModule
