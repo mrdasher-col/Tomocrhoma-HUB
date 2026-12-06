@@ -1,6 +1,6 @@
 --[[
-    ESP MODULE | MM2 (V2.3)
-    Continuous Event Hooks + Inventory Fallback + Torso Laser + Box ESP
+    ESP MODULE | MM2 (V2.4 - Strict Event Presence = Alive, Missing = Dead)
+    Continuous Event Hooks + Torso Laser + Box ESP + UI Ready
 ]]
 
 local ESPModule = {}
@@ -13,18 +13,11 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 
 local LocalPlayer = Players.LocalPlayer
-local Camera = Workspace.CurrentCamera
-
-Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
-    if Workspace.CurrentCamera then
-        Camera = Workspace.CurrentCamera
-    end
-end)
 
 --// DEFAULT CONFIG
 local DEFAULT_CONFIG = {
     UpdateInterval = 0.20,
-    FallbackInterval = 0.75,
+    FallbackInterval = 1.0,
 
     FillTransparency = 0.50,
     OutlineTransparency = 0.0,
@@ -52,11 +45,11 @@ local DEFAULT_COLORS = {
     gun      = Color3.fromRGB(255, 220, 0),
 }
 
---// ATOMIC ROLE CACHE & STATE
+--// STRICT EVENT CACHE & STATE
 local roleCache = {
     generation = 0,
     roles = {},          -- [playerName] = "Murderer" | "Sheriff" | "Hero" | "Innocent"
-    fromEvent = {},      -- [playerName] = true
+    inEvent = {},        -- [playerName] = true ONLY if reported in round events/data
     dead = {},           -- [playerName] = true
     sheriffName = nil,
     murdererName = nil,
@@ -66,7 +59,7 @@ local roleCache = {
 local trackedPlayers = {}
 local trackedGunDrops = {}
 local hookedRemotes = {}
-local tracerLines = {} -- [player] = Drawing line
+local tracerLines = {}
 
 local playerConnections = {}
 local globalConnections = {}
@@ -75,8 +68,9 @@ local renderConnection = nil
 
 local espEnabled = true
 local inventoryFallbackEnabled = DEFAULT_CONFIG.InventoryFallback
-local roundActive = true
-local roundEnded = false
+local roundActive = false
+local roundEnded = true
+local hasReceivedRoundData = false
 local isInitialized = false
 
 local getPlayerDataRemote = nil
@@ -111,7 +105,7 @@ local updatePlayer
 local checkAndTrackGunDrop
 local watchSheriffDeath
 local syncFromServerData
-local recoverFromInventory
+local resolveEffectiveRoleKey
 
 --// HELPERS
 local function disconnect(connection)
@@ -165,6 +159,119 @@ local function getTorsoPart(character)
         or character:FindFirstChild("Torso")
         or character:FindFirstChild("HumanoidRootPart")
         or character:FindFirstChild("Head")
+end
+
+--// CACHE & ROUND STATE
+local function clearRoleCache(reason)
+    roleCache.generation += 1
+    table.clear(roleCache.roles)
+    table.clear(roleCache.inEvent)
+    table.clear(roleCache.dead)
+    roleCache.sheriffName = nil
+    roleCache.murdererName = nil
+    roleCache.sheriffDead = false
+
+    disconnect(sheriffDeathConnection)
+    sheriffDeathConnection = nil
+
+    if reason then
+        print("[ESP] Cache cleared (" .. tostring(reason) .. ") | Gen:", roleCache.generation)
+    end
+end
+
+local function markRoundEnded()
+    roundActive = false
+    roundEnded = true
+    table.clear(roleCache.inEvent)
+    table.clear(roleCache.dead)
+    roleCache.sheriffDead = true
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            roleCache.dead[player.Name] = true
+        end
+    end
+end
+
+local function assignRoleFromEvent(playerName, role)
+    local canonical = canonicalRoleName(role)
+
+    if canonical == "Dead" then
+        roleCache.inEvent[playerName] = nil
+        roleCache.dead[playerName] = true
+        roleCache.roles[playerName] = "Dead"
+        if roleCache.sheriffName == playerName then
+            roleCache.sheriffDead = true
+        end
+        return
+    end
+
+    roleCache.inEvent[playerName] = true
+    roleCache.dead[playerName] = nil
+
+    if canonical == "Murderer" then
+        if roleCache.murdererName and roleCache.murdererName ~= playerName then
+            if roleCache.roles[roleCache.murdererName] == "Murderer" then
+                roleCache.roles[roleCache.murdererName] = "Innocent"
+            end
+        end
+        roleCache.murdererName = playerName
+    elseif canonical == "Sheriff" then
+        if roleCache.sheriffName and roleCache.sheriffName ~= playerName then
+            if roleCache.roles[roleCache.sheriffName] == "Sheriff" then
+                roleCache.roles[roleCache.sheriffName] = "Innocent"
+            end
+        end
+        roleCache.sheriffName = playerName
+        roleCache.sheriffDead = false
+
+        local sheriffPlayer = Players:FindFirstChild(playerName)
+        if sheriffPlayer then
+            watchSheriffDeath(sheriffPlayer)
+        end
+    end
+
+    roleCache.roles[playerName] = canonical
+end
+
+--// STRICT RULE: IF NOT IN EVENTS (OR MARKED DEAD / ROUND ENDED) -> DEAD
+resolveEffectiveRoleKey = function(player)
+    if not player then
+        return "dead"
+    end
+
+    if roundEnded or not hasReceivedRoundData then
+        return "dead"
+    end
+
+    if roleCache.dead[player.Name] == true then
+        return "dead"
+    end
+
+    -- Si el nombre no aparece en los eventos de la ronda actual, se considera muerto
+    if roleCache.inEvent[player.Name] ~= true then
+        return "dead"
+    end
+
+    local cachedRole = roleCache.roles[player.Name]
+    if not cachedRole or cachedRole == "Dead" then
+        return "dead"
+    end
+
+    local key = normalizeRoleKey(cachedRole)
+
+    if key == "hero" and not roleCache.sheriffDead then
+        return "innocent"
+    end
+
+    return key
+end
+
+local function isRoleAllowedByFilter(roleKey)
+    if not activeRoleFilter then
+        return true
+    end
+    return activeRoleFilter[roleKey] == true
 end
 
 --// TRACER / LASER LINE (DRAWING API)
@@ -224,38 +331,23 @@ local function updateTracers()
         if player == LocalPlayer then
             hideTracer(player)
         else
-            local shouldShow = espEnabled and activeOptions.Tracer and player.Character ~= nil
-            if shouldShow then
-                local roleKey = (function()
-                    -- Reutiliza la lógica de estado vivo/muerto y rol
-                    if roundEnded or roleCache.dead[player.Name] == true then
-                        return "dead"
-                    end
-                    local hum = player.Character:FindFirstChildOfClass("Humanoid")
-                    if hum and hum.Health <= 0 then
-                        return "dead"
-                    end
-                    return normalizeRoleKey(roleCache.roles[player.Name] or "Innocent")
-                end)()
+            local roleKey = resolveEffectiveRoleKey(player)
+            local shouldShow = espEnabled
+                and activeOptions.Tracer
+                and player.Character ~= nil
+                and isRoleAllowedByFilter(roleKey)
 
-                if activeRoleFilter and activeRoleFilter[roleKey] ~= true then
-                    shouldShow = false
-                end
-
-                local torso = shouldShow and getTorsoPart(player.Character) or nil
-                if torso then
-                    local screenPos, onScreen = cam:WorldToViewportPoint(torso.Position)
-                    if onScreen and screenPos.Z > 0 then
-                        local line = getOrCreateTracer(player)
-                        if line then
-                            local origin = Vector2.new(cam.ViewportSize.X * 0.5, cam.ViewportSize.Y)
-                            line.From = origin
-                            line.To = Vector2.new(screenPos.X, screenPos.Y)
-                            line.Color = activeColors[roleKey] or activeColors.innocent
-                            line.Visible = true
-                        end
-                    else
-                        hideTracer(player)
+            local torso = shouldShow and getTorsoPart(player.Character) or nil
+            if torso then
+                local screenPos, onScreen = cam:WorldToViewportPoint(torso.Position)
+                if onScreen and screenPos.Z > 0 then
+                    local line = getOrCreateTracer(player)
+                    if line then
+                        local origin = Vector2.new(cam.ViewportSize.X * 0.5, cam.ViewportSize.Y)
+                        line.From = origin
+                        line.To = Vector2.new(screenPos.X, screenPos.Y)
+                        line.Color = activeColors[roleKey] or activeColors.dead
+                        line.Visible = true
                     end
                 else
                     hideTracer(player)
@@ -264,83 +356,6 @@ local function updateTracers()
                 hideTracer(player)
             end
         end
-    end
-end
-
---// CACHE & ALIVE/DEAD STATE
-local function clearRoleCache(reason)
-    roleCache.generation += 1
-    table.clear(roleCache.roles)
-    table.clear(roleCache.fromEvent)
-    table.clear(roleCache.dead)
-    roleCache.sheriffName = nil
-    roleCache.murdererName = nil
-    roleCache.sheriffDead = false
-
-    disconnect(sheriffDeathConnection)
-    sheriffDeathConnection = nil
-
-    if reason then
-        print("[ESP] Cache cleared (" .. tostring(reason) .. ") | Gen:", roleCache.generation)
-    end
-end
-
-local function markAllPlayersDeadOnRoundEnd()
-    roundActive = false
-    roundEnded = true
-    table.clear(roleCache.dead)
-
-    for _, player in ipairs(Players:GetPlayers()) do
-        if player ~= LocalPlayer then
-            roleCache.dead[player.Name] = true
-        end
-    end
-end
-
-local function setPlayerAliveState(player, alive)
-    if not player then
-        return
-    end
-    if alive then
-        if not roundEnded then
-            roleCache.dead[player.Name] = nil
-            if roleCache.sheriffName == player.Name then
-                roleCache.sheriffDead = false
-            end
-        end
-    else
-        roleCache.dead[player.Name] = true
-        if roleCache.sheriffName == player.Name then
-            roleCache.sheriffDead = true
-        end
-    end
-end
-
-local function assignRole(playerName, role, isFromEvent)
-    local canonical = canonicalRoleName(role)
-
-    if canonical == "Murderer" then
-        if roleCache.murdererName and roleCache.murdererName ~= playerName then
-            roleCache.roles[roleCache.murdererName] = "Innocent"
-        end
-        roleCache.murdererName = playerName
-    elseif canonical == "Sheriff" then
-        if roleCache.sheriffName and roleCache.sheriffName ~= playerName then
-            roleCache.roles[roleCache.sheriffName] = "Innocent"
-        end
-        roleCache.sheriffName = playerName
-        roleCache.sheriffDead = false
-        roleCache.dead[playerName] = nil
-
-        local sheriffPlayer = Players:FindFirstChild(playerName)
-        if sheriffPlayer then
-            watchSheriffDeath(sheriffPlayer)
-        end
-    end
-
-    roleCache.roles[playerName] = canonical
-    if isFromEvent then
-        roleCache.fromEvent[playerName] = true
     end
 end
 
@@ -507,67 +522,6 @@ local function applyBillboard(target, text, color)
     return billboard
 end
 
---// INVENTORY HELPERS
-local function getInventoryItems(player)
-    local items = {}
-    local character = player.Character
-    local backpack = player:FindFirstChildOfClass("Backpack")
-
-    if character then
-        for _, item in ipairs(character:GetChildren()) do
-            table.insert(items, item)
-        end
-    end
-
-    if backpack then
-        for _, item in ipairs(backpack:GetChildren()) do
-            table.insert(items, item)
-        end
-    end
-
-    return items
-end
-
-local function getInventoryRole(player)
-    for _, item in ipairs(getInventoryItems(player)) do
-        if item:IsA("Tool") then
-            local name = item.Name:lower()
-            if name:match("^knife") or item:FindFirstChild("KnifeScript") then
-                return "Murderer"
-            end
-            if name:match("^gun") or item:FindFirstChild("GunScript") then
-                return "Gun"
-            end
-        end
-    end
-    return nil
-end
-
-local function checkPlayerInventoryForGun(player)
-    return getInventoryRole(player) == "Gun"
-end
-
-local function isPlayerMarkedDead(player)
-    if roundEnded then
-        return true
-    end
-
-    if roleCache.dead[player.Name] == true then
-        return true
-    end
-
-    local character = player.Character
-    if character then
-        local humanoid = character:FindFirstChildOfClass("Humanoid")
-        if humanoid and humanoid.Health <= 0 then
-            roleCache.dead[player.Name] = true
-            return true
-        end
-    end
-
-    return false
-end
-
 --// SHERIFF DEATH WATCH
 watchSheriffDeath = function(player)
     disconnect(sheriffDeathConnection)
@@ -593,7 +547,9 @@ watchSheriffDeath = function(player)
             end
 
             roleCache.sheriffDead = true
+            roleCache.inEvent[player.Name] = nil
             roleCache.dead[player.Name] = true
+            roleCache.roles[player.Name] = "Dead"
 
             for _, target in ipairs(Players:GetPlayers()) do
                 task.spawn(updatePlayer, target)
@@ -616,33 +572,7 @@ watchSheriffDeath = function(player)
     end)
 end
 
---// ROLE RESOLUTION & PLAYER UPDATE
-local function resolveEffectiveRoleKey(player)
-    if isPlayerMarkedDead(player) then
-        return "dead"
-    end
-
-    local cachedRole = roleCache.roles[player.Name] or "Innocent"
-    local key = normalizeRoleKey(cachedRole)
-
-    if key == "hero" and not roleCache.sheriffDead then
-        return "innocent"
-    end
-
-    if checkPlayerInventoryForGun(player) and roleCache.sheriffDead then
-        return "hero"
-    end
-
-    return key
-end
-
-local function isRoleAllowedByFilter(roleKey)
-    if not activeRoleFilter then
-        return true
-    end
-    return activeRoleFilter[roleKey] == true
-end
-
+--// PLAYER UPDATE
 updatePlayer = function(player)
     if not player or player == LocalPlayer then
         return
@@ -672,7 +602,7 @@ updatePlayer = function(player)
         return
     end
 
-    local color = activeColors[roleKey] or activeColors.innocent
+    local color = activeColors[roleKey] or activeColors.dead
     local labelText = player.DisplayName .. " [" .. canonicalRoleName(roleKey) .. "]"
 
     applyHighlight(character, color)
@@ -725,33 +655,45 @@ checkAndTrackGunDrop = function(obj)
     table.insert(globalConnections, connection)
 end
 
---// SERVER DATA SYNC & EVENT PARSER
-local function applyPlayerDataTable(data, isResetEvent, isFromEvent)
+--// SERVER DATA SYNC & STRICT EVENT PARSER
+local function applyPlayerDataTable(data, isResetEvent)
     if type(data) ~= "table" then
         return
     end
 
     if isResetEvent then
         clearRoleCache("Event reset")
-        roundActive = true
-        roundEnded = false
+    else
+        -- En actualizaciones parciales, limpiamos marcas de eventos previas y reconstruimos desde el payload
+        table.clear(roleCache.inEvent)
+        table.clear(roleCache.dead)
     end
+
+    hasReceivedRoundData = true
+    roundActive = true
+    roundEnded = false
 
     for playerName, playerData in pairs(data) do
         if type(playerData) == "table" then
             local nameStr = tostring(playerName)
+            local isDeadFlag = (playerData.Dead == true or playerData.Killed == true)
 
-            if playerData.Role then
-                assignRole(nameStr, playerData.Role, isFromEvent == true)
-            end
-
-            if playerData.Dead == true or playerData.Killed == true then
+            if isDeadFlag then
+                roleCache.inEvent[nameStr] = nil
                 roleCache.dead[nameStr] = true
+                roleCache.roles[nameStr] = "Dead"
                 if nameStr == roleCache.sheriffName then
                     roleCache.sheriffDead = true
                 end
-            elseif playerData.Dead == false and playerData.Killed == false and not roundEnded then
+            elseif playerData.Role then
+                assignRoleFromEvent(nameStr, playerData.Role)
+            else
+                -- Si aparece en el evento sin estar muerto ni tener rol explícito, está activo en ronda como Innocent
+                roleCache.inEvent[nameStr] = true
                 roleCache.dead[nameStr] = nil
+                if not roleCache.roles[nameStr] or roleCache.roles[nameStr] == "Dead" then
+                    roleCache.roles[nameStr] = "Innocent"
+                end
             end
         end
     end
@@ -762,10 +704,6 @@ local function applyPlayerDataTable(data, isResetEvent, isFromEvent)
 end
 
 syncFromServerData = function(forceClear)
-    if roundEnded then
-        return false
-    end
-
     if not getPlayerDataRemote then
         local remotes = ReplicatedStorage:FindFirstChild("Remotes")
         local gameplay = remotes and remotes:FindFirstChild("Gameplay")
@@ -786,74 +724,14 @@ syncFromServerData = function(forceClear)
     end)
 
     if ok and type(data) == "table" then
-        applyPlayerDataTable(data, forceClear == true, true)
+        applyPlayerDataTable(data, forceClear == true)
         return true
     end
 
     return false
 end
 
---// CONTINUOUS INVENTORY FALLBACK
-recoverFromInventory = function()
-    if not inventoryFallbackEnabled or roundEnded then
-        return
-    end
-
-    for _, player in ipairs(Players:GetPlayers()) do
-        if player ~= LocalPlayer then
-            local character = player.Character
-            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-
-            if humanoid and humanoid.Health > 0 and roleCache.dead[player.Name] and not roundEnded then
-                setPlayerAliveState(player, true)
-            end
-
-            if not isPlayerMarkedDead(player) then
-                local invRole = getInventoryRole(player)
-
-                if invRole == "Murderer" and roleCache.roles[player.Name] ~= "Murderer" then
-                    assignRole(player.Name, "Murderer", false)
-                elseif invRole == "Gun" then
-                    if roleCache.sheriffDead then
-                        if roleCache.roles[player.Name] ~= "Sheriff" and roleCache.roles[player.Name] ~= "Murderer" then
-                            roleCache.roles[player.Name] = "Hero"
-                        end
-                    elseif not roleCache.sheriffName then
-                        assignRole(player.Name, "Sheriff", false)
-                    end
-                end
-            end
-        end
-    end
-end
-
 --// PLAYER HOOK & VISUAL REFRESH
-local function hookCharacterHumanoid(player, character)
-    local humanoid = character:FindFirstChildOfClass("Humanoid") or character:WaitForChild("Humanoid", 5)
-    if not humanoid then
-        return
-    end
-
-    local connections = playerConnections[player] or {}
-    disconnect(connections.humanoidDied)
-    disconnect(connections.humanoidHealth)
-    playerConnections[player] = connections
-
-    connections.humanoidDied = humanoid.Died:Connect(function()
-        setPlayerAliveState(player, false)
-        updatePlayer(player)
-    end)
-
-    connections.humanoidHealth = humanoid.HealthChanged:Connect(function(health)
-        if health <= 0 then
-            setPlayerAliveState(player, false)
-        elseif not roundEnded then
-            setPlayerAliveState(player, true)
-        end
-        updatePlayer(player)
-    end)
-end
-
 local function hookPlayer(player)
     if player == LocalPlayer or playerConnections[player] then
         return
@@ -864,10 +742,6 @@ local function hookPlayer(player)
 
     connections.characterAdded = player.CharacterAdded:Connect(function(character)
         trackedPlayers[player] = { character = character }
-        if not roundEnded then
-            setPlayerAliveState(player, true)
-        end
-        task.spawn(hookCharacterHumanoid, player, character)
         task.delay(0.15, function()
             updatePlayer(player)
         end)
@@ -883,7 +757,6 @@ local function hookPlayer(player)
 
     if player.Character then
         trackedPlayers[player] = { character = player.Character }
-        task.spawn(hookCharacterHumanoid, player, player.Character)
         task.spawn(updatePlayer, player)
     end
 end
@@ -928,17 +801,14 @@ local function hookSingleRemote(remote)
             local args = { ... }
 
             if roundEndEvents[eventName] then
-                markAllPlayersDeadOnRoundEnd()
+                markRoundEnded()
                 refreshAllVisualsInternal()
                 return
             end
 
             if roundStartEvents[eventName] then
                 clearRoleCache(eventName)
-                roundActive = true
-                roundEnded = false
-            elseif eventName == "Fade" and roundEnded then
-                clearRoleCache("Fade after RoundEnd")
+                hasReceivedRoundData = true
                 roundActive = true
                 roundEnded = false
             end
@@ -946,16 +816,14 @@ local function hookSingleRemote(remote)
             local parsedAnyTable = false
             for _, value in ipairs(args) do
                 if type(value) == "table" then
-                    applyPlayerDataTable(value, roundStartEvents[eventName] == true, true)
+                    applyPlayerDataTable(value, roundStartEvents[eventName] == true)
                     parsedAnyTable = true
                 end
             end
 
-            if not parsedAnyTable and (roundStartEvents[eventName] or eventName == "Fade" or eventName == "PlayerDataChanged") and not roundEnded then
+            if not parsedAnyTable and (roundStartEvents[eventName] or eventName == "Fade" or eventName == "PlayerDataChanged") then
                 task.delay(0.15, function()
-                    if not roundEnded then
-                        syncFromServerData(roundStartEvents[eventName] == true)
-                    end
+                    syncFromServerData(roundStartEvents[eventName] == true)
                 end)
             end
         end)
@@ -981,9 +849,7 @@ function ESPModule:SetEnabled(state)
             clearESP(drop)
         end
     else
-        if not roundEnded then
-            syncFromServerData(false)
-        end
+        syncFromServerData(false)
         refreshAllVisualsInternal()
     end
 end
@@ -1002,7 +868,11 @@ end
 
 function ESPModule:GetPlayerRole(playerOrName)
     local name = typeof(playerOrName) == "Instance" and playerOrName.Name or tostring(playerOrName)
-    return roleCache.roles[name] or "Innocent"
+    local player = Players:FindFirstChild(name)
+    if player then
+        return canonicalRoleName(resolveEffectiveRoleKey(player))
+    end
+    return "Dead"
 end
 
 function ESPModule:HasGun(player)
@@ -1012,7 +882,18 @@ function ESPModule:HasGun(player)
     if not player or not player:IsA("Player") then
         return false
     end
-    return checkPlayerInventoryForGun(player)
+    local char = player.Character
+    local bp = player:FindFirstChildOfClass("Backpack")
+    for _, container in ipairs({ char, bp }) do
+        if container then
+            for _, item in ipairs(container:GetChildren()) do
+                if item:IsA("Tool") and item.Name:lower():match("^gun") then
+                    return true
+                end
+            end
+        end
+    end
+    return false
 end
 
 function ESPModule:IsRoundActive()
@@ -1021,8 +902,6 @@ end
 
 function ESPModule:ClearCache()
     clearRoleCache("Manual")
-    roundEnded = false
-    roundActive = true
     refreshAllVisualsInternal()
 end
 
@@ -1168,13 +1047,11 @@ function ESPModule:Init()
 
     isInitialized = true
 
-    -- GunDrops existentes y nuevos
     for _, obj in ipairs(Workspace:GetDescendants()) do
         checkAndTrackGunDrop(obj)
     end
     table.insert(globalConnections, Workspace.DescendantAdded:Connect(checkAndTrackGunDrop))
 
-    -- Jugadores existentes y nuevos
     for _, player in ipairs(Players:GetPlayers()) do
         hookPlayer(player)
     end
@@ -1202,7 +1079,7 @@ function ESPModule:Init()
         playerConnections[player] = nil
         trackedPlayers[player] = nil
         roleCache.roles[player.Name] = nil
-        roleCache.fromEvent[player.Name] = nil
+        roleCache.inEvent[player.Name] = nil
         roleCache.dead[player.Name] = nil
 
         if roleCache.sheriffName == player.Name then
@@ -1216,7 +1093,6 @@ function ESPModule:Init()
         end
     end))
 
-    -- Hook continuo de eventos en ReplicatedStorage (incluyendo remotes añadidos tarde)
     task.spawn(function()
         local remotes = ReplicatedStorage:WaitForChild("Remotes", 10)
         local gameplay = remotes and remotes:WaitForChild("Gameplay", 10)
@@ -1235,7 +1111,6 @@ function ESPModule:Init()
         syncFromServerData(true)
     end)
 
-    -- Renderizado de láser desde el torso por frame
     renderConnection = RunService.RenderStepped:Connect(function()
         if not isInitialized then
             return
@@ -1245,7 +1120,6 @@ function ESPModule:Init()
         end
     end)
 
-    -- Loop de actualización de visuales y estado vivo/muerto
     task.spawn(function()
         while isInitialized do
             if espEnabled then
@@ -1257,18 +1131,16 @@ function ESPModule:Init()
         end
     end)
 
-    -- Loop continuo de fallback de inventario y sincronización
     task.spawn(function()
         while isInitialized do
             if not roundEnded then
-                recoverFromInventory()
                 syncFromServerData(false)
             end
             task.wait(DEFAULT_CONFIG.FallbackInterval)
         end
     end)
 
-    print("[ESP] Module V2.3 initialized.")
+    print("[ESP] Module V2.4 initialized (Strict Event Presence).")
 end
 
 function ESPModule:Destroy()
@@ -1309,8 +1181,9 @@ function ESPModule:Destroy()
     table.clear(trackedGunDrops)
     clearRoleCache("Destroy")
 
-    roundEnded = false
-    roundActive = true
+    roundEnded = true
+    roundActive = false
+    hasReceivedRoundData = false
 
     print("[ESP] Module destroyed.")
 end
