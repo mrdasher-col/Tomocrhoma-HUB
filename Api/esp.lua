@@ -1,9 +1,16 @@
 --[[
-    ESP MODULE | MM2 (V2.6 - Full MM2 Role Remotes Hook + Atomic Cache)
+    
+    Esp MM2 | Event Hooking(Works on solara) | V 2.6
+
     Hooks: GetPlayerData, RoleSelect, ShowRoleSelect, ShowRoleSelectNew,
            RoundStart, Fade, PlayerDataChanged, UpdatePlayerData,
            RoundEndFade, GameOver
-]]
+
+        
+
+    By dasher
+
+--]]
 
 local ESPModule = {}
 ESPModule.__index = ESPModule
@@ -1169,6 +1176,127 @@ function ESPModule:Init()
     print("[ESP] Module V2.6 initialized (Full MM2 Role Hooks).")
 end
 
+--// FUNCIONES APARTE: OBTENER USERNAME REAL (player.Name) DE MURDER Y SHERIFF (INCLUYE HERO)
+
+local function isAliveInCurrentRound(player)
+    if not player or not player.Parent then
+        return false
+    end
+    if roundEnded or not hasReceivedRoundData then
+        return false
+    end
+    if roleCache.dead[player.Name] == true then
+        return false
+    end
+    if roleCache.inEvent[player.Name] ~= true then
+        return false
+    end
+    return true
+end
+
+local function get_murder()
+    -- 1. Si hay un Murderer registrado en caché y sigue vivo/presente en la ronda actual
+    if roleCache.murdererName then
+        local murderPlayer = Players:FindFirstChild(roleCache.murdererName)
+        if murderPlayer and isAliveInCurrentRound(murderPlayer) then
+            return murderPlayer.Name
+        end
+    end
+
+    -- 2. Respaldo: buscar en roleCache.roles o en el inventario (Knife)
+    for _, player in ipairs(Players:GetPlayers()) do
+        if isAliveInCurrentRound(player) then
+            local cachedRole = roleCache.roles[player.Name]
+            if cachedRole == "Murderer" then
+                return player.Name
+            end
+
+            local char = player.Character
+            local bp = player:FindFirstChildOfClass("Backpack")
+            for _, container in ipairs({ char, bp }) do
+                if container then
+                    for _, item in ipairs(container:GetChildren()) do
+                        if item:IsA("Tool") and (item.Name:lower():match("^knife") or item:FindFirstChild("KnifeScript")) then
+                            return player.Name
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return nil
+end
+
+
+--- GET murder/sherif(and hero)
+
+local function get_sherif()
+    local heroUsername = nil
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if isAliveInCurrentRound(player) then
+            local cachedRole = roleCache.roles[player.Name]
+            if cachedRole == "Hero" then
+                heroUsername = player.Name
+                break
+            end
+
+            if roleCache.sheriffDead then
+                local char = player.Character
+                local bp = player:FindFirstChildOfClass("Backpack")
+                for _, container in ipairs({ char, bp }) do
+                    if container then
+                        for _, item in ipairs(container:GetChildren()) do
+                            if item:IsA("Tool") and (item.Name:lower():match("^gun") or item:FindFirstChild("GunScript")) then
+                                heroUsername = player.Name
+                                break
+                            end
+                        end
+                    end
+                end
+                if heroUsername then
+                    break
+                end
+            end
+        end
+    end
+
+    -- GET username
+    if roleCache.sheriffName and not roleCache.sheriffDead then
+        local sheriffPlayer = Players:FindFirstChild(roleCache.sheriffName)
+        if sheriffPlayer and isAliveInCurrentRound(sheriffPlayer) then
+            return sheriffPlayer.Name
+        end
+    end
+
+
+    if heroUsername then
+        return heroUsername
+    end
+
+
+    if not roleCache.sheriffDead then
+        for _, player in ipairs(Players:GetPlayers()) do
+            if isAliveInCurrentRound(player) then
+                local char = player.Character
+                local bp = player:FindFirstChildOfClass("Backpack")
+                for _, container in ipairs({ char, bp }) do
+                    if container then
+                        for _, item in ipairs(container:GetChildren()) do
+                            if item:IsA("Tool") and (item.Name:lower():match("^gun") or item:FindFirstChild("GunScript")) then
+                                return player.Name
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return nil
+end
+
 function ESPModule:Destroy()
     if not isInitialized then
         return
@@ -1214,5 +1342,24 @@ function ESPModule:Destroy()
 
     print("[ESP] Module destroyed.")
 end
+
+print([[
+    
+    ______                 
+   / ____/________         
+  / __/ / ___/ __ \        
+ / /___(__  ) /_/ /        
+/_____/____/ .___/         
+         _/_/_____  ______ 
+        /  |/  /  |/  /__ \
+       / /|_/ / /|_/ /__/ /
+      / /  / / /  / // __/ 
+     /_/  /_/_/  /_//____/ --By Dasher
+                                 
+]])
+
+print("[ESP] Hello! ESP Module V2.6 loaded. Tanks for the support 4 the script.")
+print("[ESP] Maded By Dasher.")
+
 
 return ESPModule
